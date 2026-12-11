@@ -71,9 +71,11 @@ These are defaults proposed in the design that Duncan didn't overrule:
 
 Version 0.1.0 uses the error path when a rewrite has no judgeable reply, as well as when the provider reports an error. Keeping the shortest attempt preserves a usable answer when the rewrite fails.
 
-The clamp drops the cycle without edits or a record if a follow-up is pending, if a human or extension message interrupts the rewrite, or if another extension hid the reply it would keep. Splitting the cycle could hide an answer to a different request or undo another extension's edit. A note after the final reply does not count as an interruption. Each run gets at most one cycle, so a continuation after acceptance or a drop cannot restart the retry schedule.
+During a rewrite, `message_start` with role `user` or `custom` marks an interjection and lifts the tool block. pi emits these events for delivered steers and follow-ups, but not for kickbacks, boundary notes or `sendMessage` with `triggerTurn: false`. At settlement, if an interjection happened or messages are pending, the clamp drops the cycle without edits or a record.
 
-The first candidate must come after the run's starting leaf if that leaf is on the branch. A rewrite candidate must come after the newest kickback. Both must be visible in the context projection. These bounds keep an earlier turn's reply out of the cycle when a rewrite is hidden. Only a human follow-up after the kickback can lift the tool block, because the new request may need tools. An extension note cannot lift that block.
+Before a cycle, candidates come after the run's starting leaf. A null anchor means the whole branch. A non-null anchor missing from the branch means no candidates. During a cycle, candidates come after the newest kickback. The clamp checks only the newest assistant entry in those bounds. Its projected reply must be visible, have stop reason `stop` or `length`, contain non-blank text and have no tool calls. If it fails any of those checks, the clamp doesn't look back.
+
+On acceptance, the clamp skips hide edits for entries that the context projection already omits. If the chosen reply is no longer visible, the clamp drops the cycle without edits or a record. Each run gets at most one cycle. A continuation after acceptance or a drop cannot start another.
 
 `/clamp reset` clears the limit override only, so it leaves the enable and hint choices alone. The hint is omitted when the clamp is off or would skip the session or model. That avoids asking for a limit the clamp won't check.
 

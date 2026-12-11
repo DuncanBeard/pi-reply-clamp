@@ -4,11 +4,12 @@ This repo is a pi extension that sends overlong final replies back to the model 
 
 ## Layout
 
-- `extensions/reply-clamp.ts` is the pi entry point. It runs the clamp cycle in `agent_before_settle`, blocks tools during a rewrite until a human follow-up, adds the hint in `before_agent_start`, registers the `/clamp` command and the two renderers, and warns about invalid settings at `session_start`.
+- `extensions/reply-clamp.ts` is the pi entry point. `agent_before_settle` runs the clamp cycle, and `message_start` detects follow-ups that lift the rewrite's tool block. The entry point also adds the hint, registers `/clamp` and the renderers, and warns about invalid settings.
 - `extensions/core.ts` holds the pure functions: settings parsing, `resolvePolicy`, `countWords`, `judge`, command parsing and the display lines. It imports only types from pi.
 - `test/core.test.mjs` unit-tests `core.ts`. `test/e2e.test.mjs` runs real `pi --mode json` and checks the requests and session entries.
 - `test/faux-provider.ts` scripts model responses and logs requests. `test/interject.ts` queues human or custom follow-ups.
-- `test/turn-note.ts` appends a note at every turn end. `test/hide-replies.ts` hides marked replies at a chosen settlement.
+- Note fixtures: `test/turn-note.ts` appends at turn end, `test/settle-note.ts` appends and continues at a chosen settlement, and `test/status-note.ts` adds a note without triggering a turn. `test/message-start-probe.ts` records user and custom message starts.
+- `test/hide-replies.ts` hides marked replies at a chosen settlement.
 - `test/rewrite-projection.ts` tests composition with another extension's redaction or omission. `test/rewind-clamp.ts` rewinds the branch to test clamp state restoration.
 - `README.md` holds the user docs and `CHANGELOG.md` the release notes, which pi shows.
 - `SPEC.md` and `docs/design-notes.md` are the design record. Read `docs/design-notes.md` before you change a decision the spec makes.

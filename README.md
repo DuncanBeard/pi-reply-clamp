@@ -76,7 +76,9 @@ The long draft still streams. Then a dim line appears for each retry, such as `r
 
 - The long draft shows while it streams.
 - An abort mid-cycle leaves the cycle in the model's context.
-- Each prompt gets at most one clamp cycle. A follow-up during a rewrite drops the cycle without edits. The cycle stays in the model's context, and the reply to the follow-up isn't checked.
+- Each run gets at most one clamp cycle, even if an extension requests another reply after acceptance.
+- A human or extension follow-up during a rewrite lifts the tool block and drops the cycle without edits. The cycle stays in context, and the clamp skips the reply to the follow-up.
+- If the newest reply is hidden or can't be checked, the clamp doesn't look back at earlier replies to start a cycle.
 - If another extension hides the reply the clamp would keep, the clamp leaves the remaining cycle messages in context.
 - Threshold compaction between attempts puts the draft in its summary.
 - On OpenAI Codex over WebSocket, pi sends the full body once after a cycle.
