@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,14 +24,18 @@ function requestDump(requests) {
 	]).join("\n");
 }
 
-function runPi(t, settings, steps, prompts) {
+function runPi(t, { steps, prompts, settings, saveSession = false }) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-reply-clamp-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const log = join(dir, "requests.log");
+	const sessionDir = join(dir, "sessions");
 	writeFileSync(log, "");
-	writeFileSync(join(dir, "settings.json"), JSON.stringify(settings));
+	writeFileSync(join(dir, "settings.json"), JSON.stringify({
+		replyClamp: { scope: "all", limitWords: 20, ...settings },
+	}));
 	const args = [
-		"--mode", "json", "--no-session", "-ne",
+		"--mode", "json", "-ne",
+		...(saveSession ? ["--session-dir", sessionDir] : ["--no-session"]),
 		"-e", "./test/faux-provider.ts", "-e", ".",
 		"--provider", "faux", "--model", "scripted",
 		...prompts,
@@ -49,15 +53,39 @@ function runPi(t, settings, steps, prompts) {
 		},
 	);
 	const requests = readJsonLines(readFileSync(log, "utf8"));
-	t.diagnostic(requestDump(requests));
 	assert.ifError(result.error);
 	assert.equal(result.status, 0, result.stderr);
 	assert.doesNotMatch(result.stderr, /extension.*error/i);
-	return { requests, events: readJsonLines(result.stdout) };
+	const events = readJsonLines(result.stdout);
+	const entries = events.filter((event) => event.type === "entry_appended").map((event) => event.entry);
+	if (!saveSession) return { requests, events, entries };
+
+	const files = readdirSync(sessionDir, { recursive: true }).filter((file) => file.endsWith(".jsonl"));
+	assert.equal(files.length, 1);
+	const history = readJsonLines(readFileSync(join(sessionDir, files[0]), "utf8"));
+	return { requests, events, entries, history };
 }
 
 const conversation = (messages) => messages.map(({ role, content }) => ({ role, content }));
 const textMessage = (role, text) => ({ role, content: [{ type: "text", text }] });
+const kickbacks = (entries) => entries.filter((entry) => entry.type === "custom_message" && entry.customType === "reply-clamp/kickback");
+const records = (entries) => entries.filter((entry) => entry.type === "custom" && entry.customType === "reply-clamp/record");
+const contextEdits = (entries) => entries.filter((entry) => entry.type === "context_edit");
+
+function assertSingleReply({ requests, events }, reply) {
+	assert.equal(requests.length, 1);
+	const replies = events.filter((event) => event.type === "message_end" && event.message.role === "assistant");
+	assert.deepEqual(conversation(replies.map((event) => event.message)), [textMessage("assistant", reply)]);
+}
+
+test("a reply under the limit makes one request with no kickback or record", (t) => {
+	const reply = "Keep the key facts.";
+	const run = runPi(t, { steps: [{ text: reply }], prompts: ["Give me a summary."] });
+
+	assertSingleReply(run, reply);
+	assert.deepEqual(kickbacks(run.entries), []);
+	assert.deepEqual(records(run.entries), []);
+});
 
 test("the rewrite preserves the request prefix and only its text reaches the next prompt", (t) => {
 	const long = "This draft includes more detail than the reader needs. ".repeat(5).trim();
@@ -65,37 +93,157 @@ test("the rewrite preserves the request prefix and only its text reaches the nex
 	const thinking = "Rewrite reasoning must not reach the next prompt.";
 	const firstPrompt = "Give me a summary.";
 	const secondPrompt = "What comes next?";
-	const { requests, events } = runPi(
-		t,
-		{ replyClamp: { limitWords: 20 } },
-		[{ text: long }, { text: short, thinking }, { text: "Done." }],
-		[firstPrompt, secondPrompt],
-	);
+	const instruction = `Your reply is 45 words. The limit is 20 words, not counting fenced code blocks.
+Rewrite it in at most 20 words. Keep the facts, decisions and next steps the user needs.
+Write it as your first and only answer to the user's last message.
+Tool calls are blocked for this rewrite, so answer from what you already have.`;
+	const { requests, history } = runPi(t, {
+		settings: { limitWords: 10, models: { "faux/scripted": 20 } },
+		steps: [{ text: long }, { text: short, thinking }, { text: "Done." }],
+		prompts: [firstPrompt, secondPrompt],
+		saveSession: true,
+	});
 
+	t.diagnostic(requestDump(requests));
 	assert.equal(requests.length, 3);
 	const [first, retry, next] = requests;
 	assert.equal(first[0].role, "system");
 	assert.deepEqual(conversation(first.slice(-1)), [textMessage("user", firstPrompt)]);
 	assert.deepEqual(retry.slice(0, first.length), first);
-	const retryTail = conversation(retry.slice(first.length));
-	assert.equal(retryTail.length, 2);
-	const [draft, kickback] = retryTail;
-	assert.deepEqual(draft, textMessage("assistant", long));
-	assert.equal(kickback.role, "user");
-	assert.match(kickback.content[0].text, /^Your reply is 45 words\. The limit is 20 words,/);
+	assert.deepEqual(conversation(retry.slice(first.length)), [
+		textMessage("assistant", long),
+		textMessage("user", instruction),
+	]);
 
 	assert.deepEqual(next.slice(0, first.length), first);
 	assert.deepEqual(conversation(next.slice(first.length)), [
 		textMessage("assistant", short),
 		textMessage("user", secondPrompt),
 	]);
-	const nextContext = JSON.stringify(next);
-	assert.ok(!nextContext.includes(long), "the long draft must not reach the next prompt");
-	assert.ok(!nextContext.includes("Your reply is 45 words."), "the kickback must not reach the next prompt");
 
-	const replies = events.filter((event) => event.type === "message_end" && event.message.role === "assistant")
-		.map((event) => event.message);
+	const replies = history.filter((entry) => entry.type === "message" && entry.message.role === "assistant");
 	assert.equal(replies.length, 3);
-	assert.ok(replies[1].content.some((block) => block.type === "thinking" && block.thinking === thinking));
-	assert.equal(replies[2].stopReason, "stop");
+	const [draft, rewrite, nextReply] = replies;
+	assert.deepEqual(conversation([draft.message, nextReply.message]), [
+		textMessage("assistant", long), textMessage("assistant", "Done."),
+	]);
+	assert.deepEqual(rewrite.message.content.map(({ type, text, thinking }) => ({ type, value: text ?? thinking })), [
+		{ type: "thinking", value: thinking }, { type: "text", value: short },
+	]);
+	const reminders = kickbacks(history);
+	assert.equal(reminders.length, 1);
+	const [kickback] = reminders;
+	assert.equal(kickback.content, instruction);
+	assert.equal(kickback.display, true);
+	assert.deepEqual(kickback.details, { words: 45, limit: 20, retry: 1, totalRetries: 2 });
+
+	const edits = contextEdits(history);
+	assert.deepEqual(edits.map(({ targetId, replacement }) => ({ targetId, replacement })), [
+		{ targetId: draft.id, replacement: null },
+		{ targetId: kickback.id, replacement: null },
+		{ targetId: rewrite.id, replacement: { content: textMessage("assistant", short).content } },
+	]);
+	assert.ok(edits.every((edit) => history.indexOf(edit) > history.indexOf(rewrite)));
+	assert.deepEqual(records(history).map((entry) => entry.data), [{
+		model: "faux/scripted", limitWords: 20, retryOverage: [0.25, 0.5], hint: false,
+		attempts: [{ entryId: draft.id, words: 45 }, { entryId: rewrite.id, words: 4 }],
+		acceptedEntryId: rewrite.id, reason: "within-limit",
+	}]);
+});
+
+test("an exhausted schedule keeps the shortest of three attempts", (t) => {
+	const draft = "draft ".repeat(40).trim();
+	const shortest = "first rewrite ".repeat(14).trim();
+	const last = "second rewrite ".repeat(17).trim();
+	const nextPrompt = "What comes next?";
+	const { requests, entries } = runPi(t, {
+		settings: { retryOverage: [0.25, 0.5] },
+		steps: [{ text: draft }, { text: shortest }, { text: last }, { text: "Done." }],
+		prompts: ["Give me a summary.", nextPrompt],
+	});
+
+	assert.equal(requests.length, 4);
+	const [first, retry1, retry2, next] = requests;
+	for (const request of [retry1, retry2, next]) assert.deepEqual(request.slice(0, first.length), first);
+	assert.deepEqual(conversation(next.slice(first.length)), [
+		textMessage("assistant", shortest),
+		textMessage("user", nextPrompt),
+	]);
+	assert.deepEqual(kickbacks(entries).map(({ details }) => details), [
+		{ words: 40, limit: 20, retry: 1, totalRetries: 2 },
+		{ words: 28, limit: 20, retry: 2, totalRetries: 2 },
+	]);
+	assert.match(retry2.at(-1).content[0].text, /^Your reply is 28 words\. The limit is 20 words,/);
+	const decisions = records(entries);
+	assert.equal(decisions.length, 1);
+	assert.equal(decisions[0].data.reason, "schedule-exhausted");
+	assert.deepEqual(decisions[0].data.attempts.map(({ words }) => words), [40, 28, 34]);
+	assert.equal(decisions[0].data.acceptedEntryId, decisions[0].data.attempts[1].entryId);
+});
+
+test("a tool call during a rewrite is blocked and neither call nor result reach the next prompt", (t) => {
+	const draft = "draft ".repeat(40).trim();
+	const rewrite = "first rewrite ".repeat(11).trim();
+	const nextPrompt = "What comes next?";
+	const blockReason = "Tool calls are blocked while you rewrite your reply to fit the length limit. Reply with text only.";
+	const { requests, events, entries } = runPi(t, {
+		steps: [
+			{ text: draft },
+			{ toolCall: { name: "read", args: { path: "SPEC.md" } } },
+			{ text: rewrite },
+			{ text: "Done." },
+		],
+		prompts: ["Give me a summary.", nextPrompt],
+	});
+
+	const toolEnds = events.filter((event) => event.type === "tool_execution_end");
+	assert.equal(toolEnds.length, 1);
+	const [blocked] = toolEnds;
+	assert.equal(blocked.isError, true);
+	assert.deepEqual(blocked.result.content, [{ type: "text", text: blockReason }]);
+
+	assert.equal(requests.length, 4);
+	const [first, retry, afterTool, next] = requests;
+	for (const request of [retry, afterTool, next]) assert.deepEqual(request.slice(0, first.length), first);
+	assert.ok(afterTool.some(({ role, content }) => role === "assistant" &&
+		content.some((block) => block.type === "toolCall" && block.id === blocked.toolCallId)));
+	assert.ok(afterTool.some(({ role, toolCallId }) => role === "toolResult" && toolCallId === blocked.toolCallId));
+	assert.deepEqual(conversation(next.slice(first.length)), [
+		textMessage("assistant", rewrite),
+		textMessage("user", nextPrompt),
+	]);
+	assert.equal(kickbacks(entries).length, 1);
+	const decisions = records(entries);
+	assert.equal(decisions.length, 1);
+	assert.equal(decisions[0].data.reason, "within-limit");
+	assert.deepEqual(decisions[0].data.attempts.map(({ words }) => words), [40, 22]);
+});
+
+test("words in a fenced code block do not trigger a rewrite", (t) => {
+	const reply = "Here is the example.\n```js\nconst items = [];\n" + "items.push('an example value');\n".repeat(15) + "```\nUse it as needed.";
+	const run = runPi(t, { steps: [{ text: reply }], prompts: ["Give me an example."] });
+
+	assertSingleReply(run, reply);
+	assert.deepEqual(kickbacks(run.entries), []);
+	assert.deepEqual(records(run.entries), []);
+});
+
+test("an empty schedule records an over-limit reply without retrying or editing it", (t) => {
+	const reply = "draft ".repeat(40).trim();
+	const run = runPi(t, {
+		settings: { retryOverage: [], hint: true },
+		steps: [{ text: reply }],
+		prompts: ["Give me a summary."],
+	});
+
+	assertSingleReply(run, reply);
+	assert.deepEqual(kickbacks(run.entries), []);
+	assert.deepEqual(contextEdits(run.entries), []);
+	const decisions = records(run.entries);
+	assert.equal(decisions.length, 1);
+	const { attempts, acceptedEntryId, reason, hint } = decisions[0].data;
+	assert.equal(reason, "schedule-exhausted");
+	assert.equal(hint, true);
+	assert.deepEqual(attempts.map(({ words }) => words), [40]);
+	assert.equal(acceptedEntryId, attempts[0].entryId);
 });

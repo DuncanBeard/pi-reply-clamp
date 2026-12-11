@@ -114,6 +114,10 @@ export function resolvePolicy(
 	return { limitWords: settings.limitWords, retryOverage };
 }
 
+export function shortestAttempt(attempts: readonly [Attempt, ...Attempt[]]): Attempt {
+	return attempts.reduce((best, attempt) => attempt.words < best.words ? attempt : best);
+}
+
 export function judge(policy: ClampPolicy, attempts: readonly [Attempt, ...Attempt[]]): Verdict {
 	const n = attempts.length - 1;
 	const last = attempts[n] ?? attempts[0];
@@ -124,6 +128,5 @@ export function judge(policy: ClampPolicy, attempts: readonly [Attempt, ...Attem
 	}
 	if (n !== policy.retryOverage.length) return { kind: "retry" };
 
-	const shortest = attempts.reduce((best, attempt) => attempt.words < best.words ? attempt : best);
-	return { kind: "accept", entryId: shortest.entryId, reason: "schedule-exhausted" };
+	return { kind: "accept", entryId: shortestAttempt(attempts).entryId, reason: "schedule-exhausted" };
 }
