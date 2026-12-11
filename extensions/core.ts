@@ -118,7 +118,8 @@ export function judge(policy: ClampPolicy, attempts: readonly [Attempt, ...Attem
 	const n = attempts.length - 1;
 	const last = attempts[n] ?? attempts[0];
 	const overage = n === 0 ? 0 : policy.retryOverage[n - 1];
-	if (overage !== undefined && last.words <= policy.limitWords * (1 + overage)) {
+	const actualOverage = (last.words - policy.limitWords) / policy.limitWords;
+	if (overage !== undefined && actualOverage <= overage) {
 		return { kind: "accept", entryId: last.entryId, reason: "within-limit" };
 	}
 	if (n !== policy.retryOverage.length) return { kind: "retry" };

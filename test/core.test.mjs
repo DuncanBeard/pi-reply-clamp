@@ -140,6 +140,12 @@ for (const [description, counts, verdict] of [
 	});
 }
 
+test("judge accepts 63 words at the 45-word limit plus 40% overage", () => {
+	assert.deepEqual(judge({ limitWords: 45, retryOverage: [0.4] }, attempts(80, 63)), {
+		kind: "accept", entryId: "retry-1", reason: "within-limit",
+	});
+});
+
 test("judge accepts an over-limit draft when the schedule is empty", () => {
 	assert.deepEqual(judge({ limitWords: 100, retryOverage: [] }, attempts(101)), {
 		kind: "accept", entryId: "draft", reason: "schedule-exhausted",
