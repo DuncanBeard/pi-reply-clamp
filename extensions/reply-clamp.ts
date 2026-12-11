@@ -11,15 +11,27 @@ const recordType = "reply-clamp/record";
 const sessionType = "reply-clamp/session";
 type Cycle =
 	| { phase: "idle" }
-	| { phase: "clamping"; policy: ClampPolicy; model: string; hint: boolean; attempts: [Attempt, ...Attempt[]] };
+	| { phase: "clamping"; policy: ClampPolicy; model: string; hint: boolean; attempts: [Attempt, ...Attempt[]] }
+	| { phase: "done" };
 type Clamping = Extract<Cycle, { phase: "clamping" }>;
+type ContextEntries = BoundaryContextPreview["contextEntries"];
 
-function isUserEntry(entry: SessionEntry): boolean {
-	return entry.type === "custom_message" || (entry.type === "message" && entry.message.role === "user");
+function isHumanMessage(entry: SessionEntry): boolean {
+	return entry.type === "message" && entry.message.role === "user";
 }
 
-function isKickback(entry: SessionEntry | undefined): boolean {
-	return entry?.type === "custom_message" && entry.customType === kickbackType;
+function isKickback(entry: SessionEntry): boolean {
+	return entry.type === "custom_message" && entry.customType === kickbackType;
+}
+
+function entriesFromAttempt(branch: readonly SessionEntry[], { entryId }: Attempt) {
+	const start = branch.findIndex(({ id }) => id === entryId);
+	return start < 0 ? [] : branch.slice(start);
+}
+
+function entriesAfterKickback(cycleEntries: readonly SessionEntry[]) {
+	const kickback = cycleEntries.findLastIndex(isKickback);
+	return kickback < 0 ? [] : cycleEntries.slice(kickback + 1);
 }
 
 function stateForBranch(branch: readonly SessionEntry[], defaultHint: boolean): SessionState {
@@ -40,19 +52,20 @@ function modelPolicy({ settings, model, state }: {
 	return model ? resolvePolicy(settings, model.provider, model.id, state.limitOverride) : null;
 }
 
-function lastJudgeableReply({ contextEntries }: BoundaryContextPreview) {
-	const projected = contextEntries.findLast(({ messages }) => messages.some((message) => message.role === "assistant"));
-	const reply = projected?.messages.findLast((message) => message.role === "assistant");
-	if (!projected || !reply || (reply.stopReason !== "stop" && reply.stopReason !== "length")) return;
-	if (!reply.content.some((block) => block.type === "text" && block.text.trim().length > 0) ||
-		reply.content.some((block) => block.type === "toolCall")) return;
-	return { entryId: projected.sourceEntry.id, reply };
+function lastJudgeableReply({ contextEntries, candidates }: { contextEntries: ContextEntries; candidates: readonly SessionEntry[] }) {
+	const visible = new Map(contextEntries.map(({ sourceEntry, messages }) => [sourceEntry.id, messages]));
+	for (const { id: entryId } of candidates.toReversed()) {
+		const reply = visible.get(entryId)?.findLast((message) => message.role === "assistant");
+		if (!reply || (reply.stopReason !== "stop" && reply.stopReason !== "length")) continue;
+		if (reply.content.some((block) => block.type === "text" && block.text.trim().length > 0) &&
+			!reply.content.some((block) => block.type === "toolCall")) return { entryId, reply };
+	}
 }
 
-function acceptanceDrafts({ clamp, branch, contextEntries, acceptedEntryId, reason }: {
+function acceptanceDrafts({ clamp, cycleEntries, contextEntries, acceptedEntryId, reason }: {
 	clamp: Clamping;
-	branch: readonly SessionEntry[];
-	contextEntries: BoundaryContextPreview["contextEntries"];
+	cycleEntries: readonly SessionEntry[];
+	contextEntries: ContextEntries;
 	acceptedEntryId: string;
 	reason: AcceptReason;
 }): SessionBoundaryDraft[] | undefined {
@@ -63,8 +76,6 @@ function acceptanceDrafts({ clamp, branch, contextEntries, acceptedEntryId, reas
 	const { model, policy, hint, attempts } = clamp;
 	const drafts: SessionBoundaryDraft[] = [];
 	const firstId = attempts[0].entryId;
-	const start = branch.findIndex((entry) => entry.id === firstId);
-	const cycleEntries = start < 0 ? [] : branch.slice(start);
 	for (const entry of cycleEntries) {
 		if (entry.id === acceptedEntryId) continue;
 		if (
@@ -89,7 +100,7 @@ function acceptanceDrafts({ clamp, branch, contextEntries, acceptedEntryId, reas
 export default function (pi: ExtensionAPI) {
 	let cycle: Cycle = { phase: "idle" };
 	let sessionState: SessionState | undefined;
-	let runState: SessionState | undefined;
+	let run: { state: SessionState | undefined; anchorId: string | null } | undefined;
 	const readSettings = () => parseSettings(pi.getSettings());
 
 	pi.registerMessageRenderer(kickbackType, (message, { outputPad }, theme) => {
@@ -153,11 +164,13 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
-		runState = sessionState;
+		cycle = { phase: "idle" };
+		const state = sessionState;
+		run = { state, anchorId: ctx.sessionManager.getLeafId() };
 		const { sections } = event.systemPromptOptions;
-		if (runState?.enabled && runState.hint) {
+		if (state?.enabled && state.hint) {
 			const { settings } = readSettings();
-			const policy = modelPolicy({ settings, model: ctx.model, state: runState });
+			const policy = modelPolicy({ settings, model: ctx.model, state });
 			if (policy && scopeAllows(settings.scope, ctx.hasUI)) {
 				sections["reply-length"] = `Keep each final reply under ${policy.limitWords} words, not counting fenced code blocks.`;
 				return;
@@ -167,34 +180,36 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_before_settle", (event, ctx) => {
-		if (event.outcome === "aborted") return;
+		if (cycle.phase === "done" || event.outcome === "aborted" || !run?.state?.enabled) return;
+		const { anchorId, state } = run;
+		const { contextEntries, pendingMessages } = event.context;
 		const branch = ctx.sessionManager.getBranch();
-		const pending = event.context.pendingMessages.length > 0;
-		if (cycle.phase === "clamping") {
-			const firstId = cycle.attempts[0].entryId;
-			const start = branch.findIndex((entry) => entry.id === firstId);
-			if (pending || (start >= 0 && branch.slice(start + 1).some((entry) => isUserEntry(entry) && !isKickback(entry)))) {
-				cycle = { phase: "idle" };
-			}
+		let cycleEntries = cycle.phase === "clamping" ? entriesFromAttempt(branch, cycle.attempts[0]) : [];
+		const afterKickback = entriesAfterKickback(cycleEntries);
+		const newestAssistant = afterKickback.findLastIndex((entry) => entry.type === "message" && entry.message.role === "assistant");
+		const interjected = afterKickback.some((entry, i) => i < newestAssistant &&
+			(isHumanMessage(entry) || (entry.type === "custom_message" && !isKickback(entry))));
+		if (pendingMessages.length > 0 || interjected) {
+			if (cycle.phase === "clamping") cycle = { phase: "done" };
+			return;
 		}
-		if (pending) return;
-		const candidate = event.outcome === "completed" ? lastJudgeableReply(event.context) : undefined;
-		const last = cycle.phase === "clamping" && cycle.attempts.some(({ entryId }) => entryId === candidate?.entryId)
-			? undefined : candidate;
-		if (cycle.phase === "idle") {
-			if (!runState?.enabled || !last) return;
-			const { entryId, reply } = last;
 
+		const candidates = cycle.phase === "idle" ? branch.slice(branch.findIndex(({ id }) => id === anchorId) + 1) : afterKickback;
+		const last = event.outcome === "completed" ? lastJudgeableReply({ contextEntries, candidates }) : undefined;
+		if (cycle.phase === "idle") {
+			if (!last) return;
+			const { entryId, reply } = last;
 			const { settings } = readSettings();
 			if (!scopeAllows(settings.scope, ctx.hasUI)) return;
-			const policy = resolvePolicy(settings, reply.provider, reply.model, runState.limitOverride);
+			const policy = resolvePolicy(settings, reply.provider, reply.model, state.limitOverride);
 			if (!policy) return;
 			const words = countWords(reply);
 			if (words <= policy.limitWords) return;
 			cycle = {
-				phase: "clamping", policy, model: `${reply.provider}/${reply.model}`, hint: runState.hint,
+				phase: "clamping", policy, model: `${reply.provider}/${reply.model}`, hint: state.hint,
 				attempts: [{ entryId, words }],
 			};
+			cycleEntries = entriesFromAttempt(branch, cycle.attempts[0]);
 		} else if (last) {
 			cycle.attempts.push({ entryId: last.entryId, words: countWords(last.reply) });
 		}
@@ -220,21 +235,20 @@ Tool calls are blocked for this rewrite, so answer from what you already have.`,
 			};
 		}
 
-		const drafts = acceptanceDrafts({
-			clamp: cycle, branch, contextEntries: event.context.contextEntries, acceptedEntryId: verdict.entryId, reason: verdict.reason,
-		});
-		cycle = { phase: "idle" };
+		const drafts = acceptanceDrafts({ clamp: cycle, cycleEntries, contextEntries, acceptedEntryId: verdict.entryId, reason: verdict.reason });
+		cycle = { phase: "done" };
 		if (drafts) return { entries: [...event.entries, ...drafts] };
 	});
 
 	pi.on("tool_call", (_event, ctx) => {
-		if (cycle.phase === "clamping" && isKickback(ctx.sessionManager.getBranch().findLast(isUserEntry))) {
-			return { block: true, reason: "Tool calls are blocked while you rewrite your reply to fit the length limit. Reply with text only." };
-		}
+		if (cycle.phase !== "clamping") return;
+		const cycleEntries = entriesFromAttempt(ctx.sessionManager.getBranch(), cycle.attempts[0]);
+		if (entriesAfterKickback(cycleEntries).some(isHumanMessage)) return;
+		return { block: true, reason: "Tool calls are blocked while you rewrite your reply to fit the length limit. Reply with text only." };
 	});
 
 	pi.on("agent_settled", () => {
 		cycle = { phase: "idle" };
-		runState = undefined;
+		run = undefined;
 	});
 }

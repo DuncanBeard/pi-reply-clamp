@@ -74,6 +74,7 @@ const textMessage = (role, text) => ({ role, content: [{ type: "text", text }] }
 const kickbacks = (entries) => entries.filter((entry) => entry.type === "custom_message" && entry.customType === "reply-clamp/kickback");
 const records = (entries) => entries.filter((entry) => entry.type === "custom" && entry.customType === "reply-clamp/record");
 const contextEdits = (entries) => entries.filter((entry) => entry.type === "context_edit");
+const blockReason = "Tool calls are blocked while you rewrite your reply to fit the length limit. Reply with text only.";
 
 function assertSingleReply({ requests, events }, reply) {
 	assert.equal(requests.length, 1);
@@ -184,6 +185,83 @@ test("an exhausted schedule keeps the shortest of three attempts", (t) => {
 	assert.equal(decisions[0].data.acceptedEntryId, decisions[0].data.attempts[1].entryId);
 });
 
+test("notes after each reply do not restart the clamp cycle", (t) => {
+	const shortest = "first rewrite ".repeat(14).trim();
+	const { requests, history, sessionFile } = runPi(t, {
+		extensions: ["./test/turn-note.ts"],
+		steps: [
+			{ text: "draft ".repeat(40).trim() },
+			{ text: shortest },
+			...Array.from({ length: 6 }, () => ({ text: "long rewrite ".repeat(17).trim() })),
+		],
+		prompts: ["Give me a summary."],
+		saveSession: true,
+	});
+
+	assert.equal(requests.length, 3, `${kickbacks(history).length} kickbacks`);
+	assert.equal(kickbacks(history).length, 2);
+	assert.deepEqual(records(history).map(({ data }) => data.reason), ["schedule-exhausted"]);
+	const notes = history.filter((entry) => entry.type === "custom_message" && entry.customType === "turn-note");
+	assert.equal(notes.length, 3);
+	assert.ok(contextEdits(history).every(({ targetId }) => !notes.some(({ id }) => id === targetId)));
+
+	const nextPrompt = "What comes next?";
+	const [next] = runPi(t, { sessionFile, steps: [{ text: "Done." }], prompts: [nextPrompt] }).requests;
+	const [first] = requests;
+	assert.deepEqual(next.slice(0, first.length), first);
+	const note = textMessage("user", "Turn note.");
+	assert.deepEqual(conversation(next.slice(first.length)), [
+		note, textMessage("assistant", shortest), note, note, textMessage("user", nextPrompt),
+	]);
+});
+
+test("an earlier turn's reply cannot become an attempt when the cycle is hidden", (t) => {
+	const earlier = "Earlier reply.";
+	const thinking = "Reasoning about the earlier question.";
+	const nextPrompt = "What comes next?";
+	const { requests, history } = runPi(t, {
+		extensions: ["./test/hide-replies.ts"],
+		env: { HIDE_ON_SETTLE: "3" },
+		steps: [
+			{ text: earlier, thinking },
+			{ text: "HIDE " + "draft ".repeat(40).trim() },
+			{ text: "HIDE this rewrite." },
+			{ text: "Done." },
+		],
+		prompts: ["First question.", "Give me a summary.", nextPrompt],
+		saveSession: true,
+	});
+
+	assert.equal(requests.length, 4);
+	assert.equal(kickbacks(history).length, 1);
+	const [original, draft, rewrite] = history.filter((entry) => entry.type === "message" && entry.message.role === "assistant");
+	assert.deepEqual(contextEdits(history).filter(({ targetId }) => targetId === original.id).map(({ replacement }) => replacement),
+		[], "the earlier reply must have no context edits");
+	assert.deepEqual(records(history), []);
+	assert.deepEqual(contextEdits(history).map(({ targetId, replacement }) => ({ targetId, replacement })), [
+		{ targetId: draft.id, replacement: null },
+		{ targetId: rewrite.id, replacement: null },
+	]);
+	const [, first, , next] = requests;
+	assert.deepEqual(conversation(first.filter(({ role }) => role === "assistant")), [
+		{ role: "assistant", content: [{ type: "thinking", thinking }, { type: "text", text: earlier }] },
+	]);
+	assert.deepEqual(next.slice(0, first.length), first);
+});
+
+test("a hidden final reply does not start a cycle on an older reply", (t) => {
+	const { requests, entries } = runPi(t, {
+		extensions: ["./test/hide-replies.ts"],
+		env: { HIDE_ON_SETTLE: "2" },
+		steps: [{ text: "earlier ".repeat(40).trim() }, { text: "HIDE my reply." }, { text: "Unexpected rewrite." }],
+		prompts: ["/clamp off", "First question.", "/clamp on", "Second question."],
+	});
+
+	assert.equal(requests.length, 2);
+	assert.deepEqual(kickbacks(entries), []);
+	assert.deepEqual(records(entries), []);
+});
+
 test("an earlier extension's redaction survives acceptance of a rewrite", (t) => {
 	const rewrite = "This rewrite contains sensitive text.";
 	const nextPrompt = "What comes next?";
@@ -236,6 +314,50 @@ for (const [label, draftWords] of [["draft", 27], ["rewrite", 40]]) {
 	});
 }
 
+test("a hidden rewrite leaves no candidate after the kickback", (t) => {
+	const draft = "draft ".repeat(40).trim();
+	const { requests, entries, history } = runPi(t, {
+		extensions: ["./test/hide-replies.ts"],
+		env: { HIDE_ON_SETTLE: "2" },
+		steps: [{ text: draft }, { text: "HIDE this rewrite." }, { text: "Done." }],
+		prompts: ["Give me a summary.", "What comes next?"],
+		saveSession: true,
+	});
+
+	assert.equal(requests.length, 3);
+	assert.equal(kickbacks(entries).length, 1);
+	const original = history.find((entry) => entry.type === "message" && entry.message.role === "assistant");
+	assert.deepEqual(records(entries).map(({ data: { attempts, acceptedEntryId, reason } }) => ({ attempts, acceptedEntryId, reason })), [{
+		attempts: [{ entryId: original.id, words: 40 }], acceptedEntryId: original.id, reason: "error",
+	}]);
+	assert.deepEqual(conversation(requests[2].slice(requests[0].length)), [
+		textMessage("assistant", draft), textMessage("user", "What comes next?"),
+	]);
+});
+
+test("a provider error during a rewrite keeps the shortest completed attempt", (t) => {
+	const draft = "draft ".repeat(40).trim();
+	const shortest = "first rewrite ".repeat(14).trim();
+	const error = "Scripted permanent failure.";
+	const { requests, events, entries, history } = runPi(t, {
+		steps: [{ text: draft }, { text: shortest, thinking: "Rewrite reasoning." }, { error }, { text: "Done." }],
+		prompts: ["Give me a summary.", "What comes next?"],
+		saveSession: true,
+	});
+
+	assert.equal(requests.length, 4);
+	assert.equal(kickbacks(entries).length, 2);
+	assert.ok(events.some(({ type, message }) => type === "message_end" && message.role === "assistant" &&
+		message.stopReason === "error" && message.errorMessage === error));
+	const [original, rewrite] = history.filter((entry) => entry.type === "message" && entry.message.role === "assistant");
+	assert.deepEqual(records(entries).map(({ data: { attempts, acceptedEntryId, reason } }) => ({ attempts, acceptedEntryId, reason })), [{
+		attempts: [{ entryId: original.id, words: 40 }, { entryId: rewrite.id, words: 28 }], acceptedEntryId: rewrite.id, reason: "error",
+	}]);
+	assert.deepEqual(conversation(requests[3].slice(requests[0].length)), [
+		textMessage("assistant", shortest), textMessage("user", "What comes next?"),
+	]);
+});
+
 test("an empty rewrite fails the cycle and leaves the original reply in context", (t) => {
 	const draft = "draft ".repeat(40).trim();
 	const thinking = "Reasoning about the original question.";
@@ -267,7 +389,6 @@ test("a tool call during a rewrite is blocked and neither call nor result reach 
 	const draft = "draft ".repeat(40).trim();
 	const rewrite = "first rewrite ".repeat(11).trim();
 	const nextPrompt = "What comes next?";
-	const blockReason = "Tool calls are blocked while you rewrite your reply to fit the length limit. Reply with text only.";
 	const { requests, events, entries } = runPi(t, {
 		steps: [
 			{ text: draft },
@@ -305,7 +426,7 @@ function assertRewriteFollowUp(t, custom) {
 	const draft = "draft ".repeat(40).trim();
 	const rewrite = "A shorter reply.";
 	const followUp = "Read the title in SPEC.md.";
-	const answer = "The title is pi-reply-clamp spec.";
+	const answer = "long answer ".repeat(20).trim();
 	const nextPrompt = "What comes next?";
 	const { requests, events, entries, history } = runPi(t, {
 		saveSession: custom,
@@ -338,7 +459,8 @@ function assertRewriteFollowUp(t, custom) {
 
 	const toolEnds = events.filter((event) => event.type === "tool_execution_end");
 	assert.equal(toolEnds.length, 1);
-	assert.equal(toolEnds[0].isError, false, JSON.stringify(toolEnds[0].result));
+	assert.equal(toolEnds[0].isError, custom, JSON.stringify(toolEnds[0].result));
+	if (custom) assert.deepEqual(toolEnds[0].result.content, [{ type: "text", text: blockReason }]);
 	assert.deepEqual(contextEdits(entries), []);
 	assert.deepEqual(records(entries), []);
 	assert.deepEqual(afterTool.slice(0, answering.length), answering);
@@ -349,11 +471,11 @@ function assertRewriteFollowUp(t, custom) {
 	]);
 }
 
-test("a follow-up during a rewrite leaves the cycle in context and can use tools", (t) => {
+test("a human follow-up drops the cycle, can use tools and gets no kickback", (t) => {
 	assertRewriteFollowUp(t, false);
 });
 
-test("a custom follow-up during a rewrite leaves the cycle in context and can use tools", (t) => {
+test("a custom follow-up drops the cycle and gets no kickback, but tools stay blocked", (t) => {
 	assertRewriteFollowUp(t, true);
 });
 

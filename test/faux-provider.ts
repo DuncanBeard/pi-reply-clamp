@@ -15,6 +15,7 @@ const exact = { additionalProperties: false };
 const script = Type.Array(Type.Union([
 	Type.Object({ toolCall: Type.Object({ name: Type.String(), args: Type.Record(Type.String(), jsonValue) }) }, exact),
 	Type.Object({ reportSystem: Type.Literal(true) }, exact),
+	Type.Object({ error: Type.String() }, exact),
 	Type.Object({ text: Type.String(), thinking: Type.Optional(Type.String()) }, exact),
 ]));
 
@@ -33,6 +34,7 @@ export default function (pi: ExtensionAPI) {
 				const system = getCurrentSystemPrompt(context.messages);
 				return fauxAssistantMessage([fauxThinking(system), fauxText("System prompt reported.")]);
 			}
+			if ("error" in step) return fauxAssistantMessage([], { stopReason: "error", errorMessage: step.error });
 			const text = fauxText(step.text);
 			return fauxAssistantMessage(step.thinking === undefined ? text : [fauxThinking(step.thinking), text]);
 		}),
