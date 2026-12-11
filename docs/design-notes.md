@@ -71,7 +71,9 @@ These are defaults proposed in the design that Duncan didn't overrule:
 
 Version 0.1.0 uses the error path when a rewrite has no judgeable reply, as well as when the provider reports an error. Keeping the shortest attempt preserves a usable answer when the rewrite fails.
 
-During a rewrite, `message_start` with role `user` or `custom` marks an interjection and lifts the tool block. pi emits these events for delivered steers and follow-ups, but not for kickbacks, boundary notes or `sendMessage` with `triggerTurn: false`. At settlement, if an interjection happened or messages are pending, the clamp drops the cycle without edits or a record.
+During a rewrite, a `message_start` with role `user` or `custom` marks an interjection. pi emits these events for delivered steers and follow-ups, but not for kickbacks or boundary notes. An assistant `message_start` after a finished attempt also marks an interjection. An attempt finishes when the assistant message ends with stop reason `stop` or `length` and no tool calls. Each kickback clears that signal. An interjection lifts the tool block and drops the cycle at settlement without edits or a record.
+
+Pending messages or an earlier handler's continuation at settlement prevent a new cycle for that reply. If a cycle is active and no interjection occurred, the clamp accepts the judge's choice. If the judge would retry, the clamp keeps the shortest attempt with reason `"interrupted"` and sends no kickback.
 
 Before a cycle, candidates come after the run's starting leaf. A null anchor means the whole branch. A non-null anchor missing from the branch means no candidates. During a cycle, candidates come after the newest kickback. The clamp checks only the newest assistant entry in those bounds. Its projected reply must be visible, have stop reason `stop` or `length`, contain non-blank text and have no tool calls. If it fails any of those checks, the clamp doesn't look back.
 
