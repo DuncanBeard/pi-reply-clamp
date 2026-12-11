@@ -67,6 +67,20 @@ These are defaults proposed in the design that Duncan didn't overrule:
 - `retryOverage: []` records overlong replies without asking for rewrites. Running in that mode first measures the problem before the clamp is turned on.
 - The 400-word default limit is a placeholder to tune.
 
+## Decisions made during the build
+
+Version 0.1.0 uses the error path when a rewrite has no judgeable reply, as well as when the provider reports an error. Keeping the shortest attempt preserves a usable answer when the rewrite fails.
+
+The clamp drops the cycle without edits or a record if a follow-up is pending, if a human or extension message interrupts the rewrite, or if another extension hid the reply it would keep. Splitting the cycle could hide an answer to a different request or undo another extension's edit. A note after the final reply does not count as an interruption. Each run gets at most one cycle, so a continuation after acceptance or a drop cannot restart the retry schedule.
+
+The first candidate must come after the run's starting leaf if that leaf is on the branch. A rewrite candidate must come after the newest kickback. Both must be visible in the context projection. These bounds keep an earlier turn's reply out of the cycle when a rewrite is hidden. Only a human follow-up after the kickback can lift the tool block, because the new request may need tools. An extension note cannot lift that block.
+
+`/clamp reset` clears the limit override only, so it leaves the enable and hint choices alone. The hint is omitted when the clamp is off or would skip the session or model. That avoids asking for a limit the clamp won't check.
+
+`judge` compares the actual overage fraction to the allowance. Multiplying out the ceiling can round down at the boundary, as it does for a 45-word limit with 40% overage. It also treats a schedule as exhausted at or past its last retry, so an extra attempt can't reopen it.
+
+The spec was written for pi 1.7.0. The installed pi 1.5.2 already supports the boundary events and context edits, so 0.1.0 was built and tested against it. Run the tests with `node --test "test/*.test.mjs"` because Node 22 and later treat the directory argument in `node --test test/` as a glob and do not find the tests.
+
 ## Ideas for later
 
 - Collapse the streaming draft once it passes the limit. `pi.registerMarkdownTransformer` runs during streaming (`isStreaming`) and only changes the display. This is untested.
