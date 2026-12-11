@@ -1,8 +1,81 @@
 # pi-reply-clamp
 
-A pi extension that sends overlong final replies back to the model for a shorter rewrite. Later turns see only the accepted reply.
+Sends overlong final replies back to the model for a shorter rewrite. Some models answer with pages of text that you end up skimming.
 
-The extension is designed but not built yet.
+A reply over the word limit goes back with a request to rewrite it. Each retry gets a larger allowance, and a fixed retry count ends the loop. Later turns see only the accepted reply, so the cached prompt prefix doesn't change. The drafts stay in the session file but leave the model's context.
 
-- [SPEC.md](SPEC.md) is the implementation spec.
-- [docs/design-notes.md](docs/design-notes.md) explains the design, the alternatives considered, and the decisions behind them.
+## Install
+
+```bash
+pi install git:github.com/DuncanBeard/pi-reply-clamp
+```
+
+Try it without installing:
+
+```bash
+pi -e git:github.com/DuncanBeard/pi-reply-clamp
+```
+
+## How a reply is judged
+
+Fenced code blocks, thinking and tool calls don't count toward the limit. A word is a token with a letter or digit, so table pipes and bullet dashes don't count either.
+
+A reply at or under `limitWords` passes. Retry *n* accepts up to `limitWords × (1 + retryOverage[n - 1])` words. With the defaults, retry 1 accepts 500 words and retry 2 accepts 600. If retry 2 is still too long, the clamp keeps the shortest reply. The request names `limitWords`, never the larger allowance, because a model told 500 aims for 500. Only final replies are checked, and tool calls are blocked during a rewrite.
+
+## Configuration
+
+`replyClamp`, in `~/.pi/agent/settings.json` or a trusted project's `.pi/settings.json`. Every field is optional:
+
+```json
+{
+	"replyClamp": {
+		"limitWords": 400,
+		"retryOverage": [0.25, 0.5],
+		"models": { "github-copilot/gpt-5*": 300, "local/*": null },
+		"hint": false,
+		"scope": "interactive"
+	}
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `limitWords` | `400` | Limit for models that no `models` key matches. A positive integer. |
+| `retryOverage` | `[0.25, 0.5]` | Allowance for each retry, as a fraction over the limit. Numbers of at least 0. The length is the retry count. `[]` records over-limit replies without asking for rewrites. |
+| `models` | `{}` | Limits by `provider/modelId` pattern, where `*` matches any run of characters. The first match, in key order, wins. A positive integer sets the limit. `null` turns the clamp off for that model. |
+| `hint` | `false` | Starting value for the hint. |
+| `scope` | `"interactive"` | `"interactive"` or `"all"`. |
+
+An invalid field falls back to its default, and an interactive session shows a warning at startup. One bad value in `models` resets all of `models`, and a `replyClamp` that isn't an object resets every field.
+
+## Commands
+
+`/clamp` changes the current session from the next prompt on, and the session saves each change.
+
+| Command | Effect |
+| --- | --- |
+| `/clamp` | Shows the clamp state, the current model's limit and schedule, the hint and the scope. |
+| `/clamp on`, `/clamp off` | Turns the clamp on or off. |
+| `/clamp <n>` | Sets a limit for every model, even those that a `null` pattern turns off. |
+| `/clamp reset` | Clears the `/clamp <n>` limit only. |
+| `/clamp hint on`, `/clamp hint off` | Turns the hint on or off. |
+
+## Hint
+
+The hint is off by default. When it is on and the clamp applies to the session and the model, the system prompt gets this sentence with the current limit, shown here with the default 400: "Keep each final reply under 400 words, not counting fenced code blocks." Toggling it mid-session can cost one cache miss.
+
+## Scope
+
+`"interactive"` skips sessions without a UI and pi-rex-agents children, which set `PI_SUBAGENT_ID`, so a subagent's report reaches its parent in full. `"all"` checks every session.
+
+## What you see
+
+The long draft still streams. Then a dim line appears for each retry, such as `reply clamp: 1,840 words, limit 400, asking for a rewrite (retry 1 of 2)`, and a dim line for the decision, such as `reply clamp: kept 470 words after 1 retry`.
+
+## Known gaps
+
+- The long draft shows while it streams.
+- An abort mid-cycle leaves the cycle in the model's context.
+- Threshold compaction between attempts puts the draft in its summary.
+- On OpenAI Codex over WebSocket, pi sends the full body once after a cycle.
+- A crash mid-cycle leaves the cycle in context, because cycle state lives in memory.

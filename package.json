@@ -1,7 +1,49 @@
 {
-	"name": "pi-reply-clamp",
+	"name": "@duncanbeard/pi-reply-clamp",
+	"version": "0.1.0",
+	"description": "Sends overlong final replies back to the model for a shorter rewrite. Later turns see only the accepted reply.",
 	"type": "module",
+	"license": "MIT",
+	"author": "Duncan Beard",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/DuncanBeard/pi-reply-clamp.git"
+	},
+	"homepage": "https://github.com/DuncanBeard/pi-reply-clamp#readme",
+	"bugs": {
+		"url": "https://github.com/DuncanBeard/pi-reply-clamp/issues"
+	},
+	"keywords": [
+		"pi-package",
+		"pi",
+		"pi-extension",
+		"reply",
+		"length",
+		"word-limit"
+	],
+	"files": [
+		"extensions",
+		"README.md",
+		"CHANGELOG.md",
+		"LICENSE"
+	],
+	"publishConfig": {
+		"access": "public"
+	},
+	"scripts": {
+		"test": "node --test \"test/*.test.mjs\""
+	},
 	"pi": {
-		"extensions": ["./extensions/reply-clamp.ts"]
+		"extensions": [
+			"./extensions/reply-clamp.ts"
+		]
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-ai": "*",
+		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-tui": "*"
+	},
+	"engines": {
+		"node": ">=22.19.0"
 	}
 }
