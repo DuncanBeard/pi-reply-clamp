@@ -7,6 +7,11 @@ export default function (pi: ExtensionAPI) {
 
 	let starts = 0;
 	pi.on("message_start", ({ message }) => {
-		if (message.role === "assistant" && ++starts === target) pi.sendUserMessage(text, { deliverAs: "followUp" });
+		if (message.role !== "assistant" || ++starts !== target) return;
+		if (process.env.INTERJECT_CUSTOM === "1") {
+			pi.sendMessage({ customType: "other-extension", content: text, display: false }, { deliverAs: "followUp", triggerTurn: true });
+		} else {
+			pi.sendUserMessage(text, { deliverAs: "followUp" });
+		}
 	});
 }

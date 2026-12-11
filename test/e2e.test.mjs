@@ -301,15 +301,16 @@ test("a tool call during a rewrite is blocked and neither call nor result reach 
 	assert.deepEqual(decisions[0].data.attempts.map(({ words }) => words), [40, 22]);
 });
 
-test("a follow-up during a rewrite leaves the cycle in context and can use tools", (t) => {
+function assertRewriteFollowUp(t, custom) {
 	const draft = "draft ".repeat(40).trim();
 	const rewrite = "A shorter reply.";
 	const followUp = "Read the title in SPEC.md.";
 	const answer = "The title is pi-reply-clamp spec.";
 	const nextPrompt = "What comes next?";
-	const { requests, events, entries } = runPi(t, {
+	const { requests, events, entries, history } = runPi(t, {
+		saveSession: custom,
 		extensions: ["./test/interject.ts"],
-		env: { INTERJECT_AT: "2", INTERJECT_TEXT: followUp },
+		env: { INTERJECT_AT: "2", INTERJECT_TEXT: followUp, INTERJECT_CUSTOM: custom ? "1" : "0" },
 		steps: [
 			{ text: draft },
 			{ text: rewrite },
@@ -322,6 +323,10 @@ test("a follow-up during a rewrite leaves the cycle in context and can use tools
 
 	assert.equal(requests.length, 5);
 	const [first, , answering, afterTool, next] = requests;
+	if (custom) {
+		assert.deepEqual(history.filter((entry) => entry.type === "custom_message" && entry.customType === "other-extension")
+			.map(({ content, display }) => ({ content, display })), [{ content: followUp, display: false }]);
+	}
 	const reminders = kickbacks(entries);
 	assert.equal(reminders.length, 1);
 	assert.deepEqual(conversation(answering.slice(first.length)), [
@@ -342,6 +347,14 @@ test("a follow-up during a rewrite leaves the cycle in context and can use tools
 		textMessage("assistant", answer),
 		textMessage("user", nextPrompt),
 	]);
+}
+
+test("a follow-up during a rewrite leaves the cycle in context and can use tools", (t) => {
+	assertRewriteFollowUp(t, false);
+});
+
+test("a custom follow-up during a rewrite leaves the cycle in context and can use tools", (t) => {
+	assertRewriteFollowUp(t, true);
 });
 
 test("words in a fenced code block do not trigger a rewrite", (t) => {
