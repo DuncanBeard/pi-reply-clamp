@@ -1,0 +1,7 @@
+{
+	"name": "pi-reply-clamp",
+	"type": "module",
+	"pi": {
+		"extensions": ["./extensions/reply-clamp.ts"]
+	}
+}
