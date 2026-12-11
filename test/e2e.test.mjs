@@ -24,7 +24,7 @@ function requestDump(requests) {
 	]).join("\n");
 }
 
-function runPi(t, { steps, prompts, settings, saveSession = false, sessionFile, extensions = [], env = {} }) {
+function runPi(t, { steps, prompts, settings, saveSession = false, sessionFile, extensions = [], afterExtensions = [], env = {} }) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-reply-clamp-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const log = join(dir, "requests.log");
@@ -39,6 +39,7 @@ function runPi(t, { steps, prompts, settings, saveSession = false, sessionFile, 
 		"--mode", "json", "-ne",
 		...sessionArgs,
 		"-e", "./test/faux-provider.ts", ...extensions.flatMap((path) => ["-e", path]), "-e", ".",
+		...afterExtensions.flatMap((path) => ["-e", path]),
 		"--provider", "faux", "--model", "scripted",
 		...prompts,
 	];
@@ -81,6 +82,31 @@ function assertSingleReply({ requests, events }, reply) {
 	const replies = events.filter((event) => event.type === "message_end" && event.message.role === "assistant");
 	assert.deepEqual(conversation(replies.map((event) => event.message)), [textMessage("assistant", reply)]);
 }
+
+test("message_start reports follow-ups but not kickbacks or extension notes", async (t) => {
+	for (const [label, custom, expected] of [["human", "0", "user"], ["custom", "1", "custom:other-extension"]]) {
+		await t.test(label, (t) => {
+			const { requests, entries } = runPi(t, {
+				extensions: ["./test/message-start-probe.ts", "./test/interject.ts", "./test/turn-note.ts", "./test/status-note.ts"],
+				afterExtensions: ["./test/settle-note.ts"],
+				env: { INTERJECT_AT: "2", INTERJECT_TEXT: "Please follow up.", INTERJECT_CUSTOM: custom, NOTE_AT: "1" },
+				steps: [{ text: "draft ".repeat(40).trim() }, { text: "Short rewrite." }, { text: "Follow-up answer." }],
+				prompts: ["Give me a summary."],
+			});
+
+			assert.equal(requests.length, 3);
+			const reminders = kickbacks(entries);
+			assert.equal(reminders.length, 1);
+			const rewriteRequest = conversation(requests[1]);
+			for (const note of [reminders[0].content, "Turn note.", "Settle note.", "Status note."]) {
+				assert.ok(rewriteRequest.some(({ role, content }) => role === "user" && content[0].text === note), note);
+			}
+			assert.deepEqual(conversation(requests[2].slice(-1)), [textMessage("user", "Please follow up.")]);
+			const observed = entries.filter((entry) => entry.type === "custom" && entry.customType === "test/message-starts");
+			assert.deepEqual(observed.map(({ data }) => data), [["user", expected]]);
+		});
+	}
+});
 
 test("a reply under the limit makes one request with no kickback or record", (t) => {
 	const reply = "Keep the key facts.";
@@ -215,6 +241,87 @@ test("notes after each reply do not restart the clamp cycle", (t) => {
 	]);
 });
 
+function assertAcceptedRewrite(history, draftWords, rewriteWords) {
+	const [draft, rewrite] = history.filter((entry) => entry.type === "message" &&
+		entry.message.role === "assistant" && entry.message.stopReason === "stop");
+	assert.equal(kickbacks(history).length, 1);
+	assert.deepEqual(records(history).map(({ data }) => data), [{
+		model: "faux/scripted", limitWords: 20, retryOverage: [0.25, 0.5], hint: false,
+		attempts: [{ entryId: draft.id, words: draftWords }, { entryId: rewrite.id, words: rewriteWords }],
+		acceptedEntryId: rewrite.id, reason: "within-limit",
+	}]);
+}
+
+const turnNote = textMessage("user", "Turn note.");
+const settleNote = textMessage("user", "Settle note.");
+const overload = { error: "529 overloaded_error: Overloaded" };
+const blockedRead = { toolCall: { name: "read", args: { path: "SPEC.md" } } };
+for (const { name, extensions, afterExtensions, retry, beforeRewrite, afterRewrite } of [
+	{
+		name: "turn notes during a blocked tool call",
+		extensions: ["./test/turn-note.ts"], retry: [blockedRead], beforeRewrite: [turnNote, turnNote], afterRewrite: [turnNote],
+	},
+	{
+		name: "a settle note appended after the kickback",
+		afterExtensions: ["./test/settle-note.ts"], retry: [], beforeRewrite: [settleNote], afterRewrite: [],
+	},
+	{
+		name: "turn notes during an overloaded rewrite",
+		extensions: ["./test/turn-note.ts"], retry: [overload], beforeRewrite: [turnNote, turnNote], afterRewrite: [turnNote],
+	},
+	{
+		name: "an overloaded rewrite already hidden by pi",
+		retry: [overload], beforeRewrite: [], afterRewrite: [],
+	},
+]) {
+	test(`the next request keeps only the accepted reply after ${name}`, (t) => {
+		const rewrite = "Short rewrite.";
+		const nextPrompt = "What comes next?";
+		const { requests, events, history } = runPi(t, {
+			extensions, afterExtensions, env: { NOTE_AT: "1" }, saveSession: true,
+			steps: [{ text: "draft ".repeat(40).trim() }, ...retry, { text: rewrite }, { text: "Done." }],
+			prompts: ["Give me a summary.", nextPrompt],
+		});
+
+		assert.equal(requests.length, 3 + retry.length);
+		const [first] = requests;
+		const next = requests.at(-1);
+		assert.deepEqual(next.slice(0, first.length), first);
+		assert.deepEqual(conversation(next.slice(first.length)), [
+			...beforeRewrite, textMessage("assistant", rewrite), ...afterRewrite, textMessage("user", nextPrompt),
+		]);
+		assertAcceptedRewrite(history, 40, 2);
+		if (retry.includes(blockedRead)) {
+			const toolEnds = events.filter(({ type }) => type === "tool_execution_end");
+			assert.deepEqual(toolEnds.map(({ isError, result }) => [isError, result.content]), [
+				[true, [{ type: "text", text: blockReason }]],
+			]);
+		}
+		if (retry.includes(overload)) {
+			const failed = history.find((entry) => entry.type === "message" && entry.message.role === "assistant" &&
+				entry.message.stopReason === "error");
+			assert.ok(failed);
+			assert.deepEqual(contextEdits(history).filter(({ targetId }) => targetId === failed.id)
+				.map(({ replacement }) => replacement), [null], "only pi should hide the failed attempt");
+		}
+	});
+}
+
+test("a settle continuation after acceptance cannot start a second cycle in the run", (t) => {
+	const rewrite = "Short rewrite.";
+	const { requests, history } = runPi(t, {
+		afterExtensions: ["./test/settle-note.ts"], env: { NOTE_AT: "2" }, saveSession: true,
+		steps: [{ text: "draft ".repeat(40).trim() }, { text: rewrite }, { text: "more ".repeat(40).trim() }, { text: "Another rewrite." }],
+		prompts: ["Give me a summary."],
+	});
+
+	assertAcceptedRewrite(history, 40, 2);
+	assert.equal(requests.length, 3);
+	const [first, , continuation] = requests;
+	assert.deepEqual(continuation.slice(0, first.length), first);
+	assert.deepEqual(conversation(continuation.slice(first.length)), [textMessage("assistant", rewrite), settleNote]);
+});
+
 test("an earlier turn's reply cannot become an attempt when the cycle is hidden", (t) => {
 	const earlier = "Earlier reply.";
 	const thinking = "Reasoning about the earlier question.";
@@ -248,6 +355,34 @@ test("an earlier turn's reply cannot become an attempt when the cycle is hidden"
 	]);
 	assert.deepEqual(next.slice(0, first.length), first);
 });
+
+for (const latest of ["   ", "HIDE the follow-up answer."]) {
+	const hidden = latest.startsWith("HIDE ");
+	test(`a ${hidden ? "hidden" : "whitespace-only"} follow-up reply does not start a cycle on the first answer`, (t) => {
+		const firstAnswer = "first answer ".repeat(20).trim();
+		const followUp = "Also, what is the title?";
+		const nextPrompt = "What comes next?";
+		const { requests, history } = runPi(t, {
+			extensions: ["./test/interject.ts", ...(hidden ? ["./test/hide-replies.ts"] : [])],
+			env: { INTERJECT_AT: "1", INTERJECT_TEXT: followUp, INTERJECT_CUSTOM: "0", HIDE_ON_SETTLE: "1" },
+			steps: [{ text: firstAnswer }, { text: latest }, { text: "Done." }, { text: "Unexpected rewrite." }],
+			prompts: ["Give me a summary.", nextPrompt], saveSession: true,
+		});
+
+		assert.deepEqual(kickbacks(history), []);
+		assert.deepEqual(records(history), []);
+		const [, last] = history.filter((entry) => entry.type === "message" && entry.message.role === "assistant");
+		assert.deepEqual(contextEdits(history).map(({ targetId, replacement }) => ({ targetId, replacement })),
+			hidden ? [{ targetId: last.id, replacement: null }] : []);
+		assert.equal(requests.length, 3);
+		const [first, , next] = requests;
+		assert.deepEqual(next.slice(0, first.length), first);
+		assert.deepEqual(conversation(next.slice(first.length)), [
+			textMessage("assistant", firstAnswer), textMessage("user", followUp),
+			...(hidden ? [] : [textMessage("assistant", latest)]), textMessage("user", nextPrompt),
+		]);
+	});
+}
 
 test("a hidden final reply does not start a cycle on an older reply", (t) => {
 	const { requests, entries } = runPi(t, {
@@ -459,8 +594,7 @@ function assertRewriteFollowUp(t, custom) {
 
 	const toolEnds = events.filter((event) => event.type === "tool_execution_end");
 	assert.equal(toolEnds.length, 1);
-	assert.equal(toolEnds[0].isError, custom, JSON.stringify(toolEnds[0].result));
-	if (custom) assert.deepEqual(toolEnds[0].result.content, [{ type: "text", text: blockReason }]);
+	assert.equal(toolEnds[0].isError, false, JSON.stringify(toolEnds[0].result));
 	assert.deepEqual(contextEdits(entries), []);
 	assert.deepEqual(records(entries), []);
 	assert.deepEqual(afterTool.slice(0, answering.length), answering);
@@ -475,7 +609,7 @@ test("a human follow-up drops the cycle, can use tools and gets no kickback", (t
 	assertRewriteFollowUp(t, false);
 });
 
-test("a custom follow-up drops the cycle and gets no kickback, but tools stay blocked", (t) => {
+test("a custom follow-up drops the cycle, can use tools and gets no kickback", (t) => {
 	assertRewriteFollowUp(t, true);
 });
 

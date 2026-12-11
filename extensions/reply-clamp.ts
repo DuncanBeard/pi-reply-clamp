@@ -11,17 +11,19 @@ const recordType = "reply-clamp/record";
 const sessionType = "reply-clamp/session";
 type Cycle =
 	| { phase: "idle" }
-	| { phase: "clamping"; policy: ClampPolicy; model: string; hint: boolean; attempts: [Attempt, ...Attempt[]] }
+	| { phase: "clamping"; policy: ClampPolicy; model: string; hint: boolean; attempts: [Attempt, ...Attempt[]]; interjected: boolean }
 	| { phase: "done" };
 type Clamping = Extract<Cycle, { phase: "clamping" }>;
 type ContextEntries = BoundaryContextPreview["contextEntries"];
 
-function isHumanMessage(entry: SessionEntry): boolean {
-	return entry.type === "message" && entry.message.role === "user";
-}
-
 function isKickback(entry: SessionEntry): boolean {
 	return entry.type === "custom_message" && entry.customType === kickbackType;
+}
+
+function entriesAfterAnchor(branch: readonly SessionEntry[], anchorId: string | null) {
+	if (anchorId === null) return branch;
+	const anchor = branch.findIndex(({ id }) => id === anchorId);
+	return anchor < 0 ? [] : branch.slice(anchor + 1);
 }
 
 function entriesFromAttempt(branch: readonly SessionEntry[], { entryId }: Attempt) {
@@ -52,14 +54,16 @@ function modelPolicy({ settings, model, state }: {
 	return model ? resolvePolicy(settings, model.provider, model.id, state.limitOverride) : null;
 }
 
-function lastJudgeableReply({ contextEntries, candidates }: { contextEntries: ContextEntries; candidates: readonly SessionEntry[] }) {
-	const visible = new Map(contextEntries.map(({ sourceEntry, messages }) => [sourceEntry.id, messages]));
-	for (const { id: entryId } of candidates.toReversed()) {
-		const reply = visible.get(entryId)?.findLast((message) => message.role === "assistant");
-		if (!reply || (reply.stopReason !== "stop" && reply.stopReason !== "length")) continue;
-		if (reply.content.some((block) => block.type === "text" && block.text.trim().length > 0) &&
-			!reply.content.some((block) => block.type === "toolCall")) return { entryId, reply };
-	}
+function judgeableNewestReply({ contextEntries, candidates }: { contextEntries: ContextEntries; candidates: readonly SessionEntry[] }) {
+	const newest = candidates.findLast((entry) => entry.type === "message" && entry.message.role === "assistant");
+	if (!newest) return;
+	const entryId = newest.id;
+	const reply = contextEntries.find(({ sourceEntry }) => sourceEntry.id === entryId)
+		?.messages.findLast((message) => message.role === "assistant");
+	if (!reply || (reply.stopReason !== "stop" && reply.stopReason !== "length")) return;
+	if (reply.content.some((block) => block.type === "toolCall") ||
+		!reply.content.some((block) => block.type === "text" && block.text.trim().length > 0)) return;
+	return { entryId, reply };
 }
 
 function acceptanceDrafts({ clamp, cycleEntries, contextEntries, acceptedEntryId, reason }: {
@@ -76,8 +80,9 @@ function acceptanceDrafts({ clamp, cycleEntries, contextEntries, acceptedEntryId
 	const { model, policy, hint, attempts } = clamp;
 	const drafts: SessionBoundaryDraft[] = [];
 	const firstId = attempts[0].entryId;
+	const visibleIds = new Set(contextEntries.filter(({ messages }) => messages.length > 0).map(({ sourceEntry }) => sourceEntry.id));
 	for (const entry of cycleEntries) {
-		if (entry.id === acceptedEntryId) continue;
+		if (entry.id === acceptedEntryId || !visibleIds.has(entry.id)) continue;
 		if (
 			(entry.type === "message" && (entry.message.role === "assistant" || entry.message.role === "toolResult")) ||
 			isKickback(entry)
@@ -179,23 +184,25 @@ export default function (pi: ExtensionAPI) {
 		delete sections["reply-length"];
 	});
 
+	pi.on("message_start", ({ message }) => {
+		if (cycle.phase === "clamping" && (message.role === "user" || message.role === "custom")) {
+			cycle.interjected = true;
+		}
+	});
+
 	pi.on("agent_before_settle", (event, ctx) => {
 		if (cycle.phase === "done" || event.outcome === "aborted" || !run?.state?.enabled) return;
 		const { anchorId, state } = run;
 		const { contextEntries, pendingMessages } = event.context;
-		const branch = ctx.sessionManager.getBranch();
-		let cycleEntries = cycle.phase === "clamping" ? entriesFromAttempt(branch, cycle.attempts[0]) : [];
-		const afterKickback = entriesAfterKickback(cycleEntries);
-		const newestAssistant = afterKickback.findLastIndex((entry) => entry.type === "message" && entry.message.role === "assistant");
-		const interjected = afterKickback.some((entry, i) => i < newestAssistant &&
-			(isHumanMessage(entry) || (entry.type === "custom_message" && !isKickback(entry))));
-		if (pendingMessages.length > 0 || interjected) {
+		if (pendingMessages.length > 0 || (cycle.phase === "clamping" && cycle.interjected)) {
 			if (cycle.phase === "clamping") cycle = { phase: "done" };
 			return;
 		}
 
-		const candidates = cycle.phase === "idle" ? branch.slice(branch.findIndex(({ id }) => id === anchorId) + 1) : afterKickback;
-		const last = event.outcome === "completed" ? lastJudgeableReply({ contextEntries, candidates }) : undefined;
+		const branch = ctx.sessionManager.getBranch();
+		let cycleEntries = cycle.phase === "clamping" ? entriesFromAttempt(branch, cycle.attempts[0]) : [];
+		const candidates = cycle.phase === "idle" ? entriesAfterAnchor(branch, anchorId) : entriesAfterKickback(cycleEntries);
+		const last = event.outcome === "completed" ? judgeableNewestReply({ contextEntries, candidates }) : undefined;
 		if (cycle.phase === "idle") {
 			if (!last) return;
 			const { entryId, reply } = last;
@@ -207,7 +214,7 @@ export default function (pi: ExtensionAPI) {
 			if (words <= policy.limitWords) return;
 			cycle = {
 				phase: "clamping", policy, model: `${reply.provider}/${reply.model}`, hint: state.hint,
-				attempts: [{ entryId, words }],
+				attempts: [{ entryId, words }], interjected: false,
 			};
 			cycleEntries = entriesFromAttempt(branch, cycle.attempts[0]);
 		} else if (last) {
@@ -240,10 +247,8 @@ Tool calls are blocked for this rewrite, so answer from what you already have.`,
 		if (drafts) return { entries: [...event.entries, ...drafts] };
 	});
 
-	pi.on("tool_call", (_event, ctx) => {
-		if (cycle.phase !== "clamping") return;
-		const cycleEntries = entriesFromAttempt(ctx.sessionManager.getBranch(), cycle.attempts[0]);
-		if (entriesAfterKickback(cycleEntries).some(isHumanMessage)) return;
+	pi.on("tool_call", () => {
+		if (cycle.phase !== "clamping" || cycle.interjected) return;
 		return { block: true, reason: "Tool calls are blocked while you rewrite your reply to fit the length limit. Reply with text only." };
 	});
 
