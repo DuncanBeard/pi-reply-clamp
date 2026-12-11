@@ -184,6 +184,48 @@ test("an exhausted schedule keeps the shortest of three attempts", (t) => {
 	assert.equal(decisions[0].data.acceptedEntryId, decisions[0].data.attempts[1].entryId);
 });
 
+test("an earlier extension's redaction survives acceptance of a rewrite", (t) => {
+	const rewrite = "This rewrite contains sensitive text.";
+	const nextPrompt = "What comes next?";
+	const { requests, entries } = runPi(t, {
+		extensions: ["./test/rewrite-projection.ts"],
+		env: { REWRITE_TARGET: rewrite },
+		steps: [{ text: "draft ".repeat(40).trim() }, { text: rewrite }, { text: "Done." }],
+		prompts: ["Give me a summary.", nextPrompt],
+	});
+
+	assert.equal(requests.length, 3);
+	const [first, , next] = requests;
+	assert.deepEqual(next.slice(0, first.length), first);
+	assert.deepEqual(conversation(next.slice(first.length)), [
+		textMessage("assistant", "REDACTED"),
+		textMessage("user", nextPrompt),
+	]);
+	assert.equal(records(entries)[0].data.reason, "within-limit");
+});
+
+test("accepting the shortest rewrite does not reveal it if an earlier extension hid it", (t) => {
+	const shortest = "first rewrite ".repeat(14).trim();
+	const last = "second rewrite ".repeat(17).trim();
+	const nextPrompt = "What comes next?";
+	const { requests, entries } = runPi(t, {
+		extensions: ["./test/rewrite-projection.ts"],
+		env: { REWRITE_TARGET: shortest, REWRITE_HIDE_AFTER: last },
+		steps: [{ text: "draft ".repeat(40).trim() }, { text: shortest }, { text: last }, { text: "Done." }],
+		prompts: ["Give me a summary.", nextPrompt],
+	});
+
+	assert.equal(requests.length, 4);
+	const [first, , , next] = requests;
+	assert.deepEqual(next.slice(0, first.length), first);
+	assert.deepEqual(conversation(next.slice(first.length)), [textMessage("user", nextPrompt)]);
+	const { acceptedEntryId, attempts, reason } = records(entries)[0].data;
+	assert.equal(reason, "schedule-exhausted");
+	assert.equal(acceptedEntryId, attempts[1].entryId);
+	assert.deepEqual(contextEdits(entries).filter((edit) => edit.targetId === acceptedEntryId)
+		.map(({ replacement }) => replacement), [null]);
+});
+
 test("an empty rewrite fails the cycle and leaves the original reply in context", (t) => {
 	const draft = "draft ".repeat(40).trim();
 	const thinking = "Reasoning about the original question.";

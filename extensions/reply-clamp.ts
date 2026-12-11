@@ -49,9 +49,10 @@ function lastJudgeableReply({ contextEntries }: BoundaryContextPreview) {
 	return { entryId: projected.sourceEntry.id, reply };
 }
 
-function acceptanceDrafts({ clamp, branch, acceptedEntryId, reason }: {
+function acceptanceDrafts({ clamp, branch, contextEntries, acceptedEntryId, reason }: {
 	clamp: Clamping;
 	branch: readonly SessionEntry[];
+	contextEntries: BoundaryContextPreview["contextEntries"];
 	acceptedEntryId: string;
 	reason: AcceptReason;
 }): SessionBoundaryDraft[] {
@@ -70,9 +71,10 @@ function acceptanceDrafts({ clamp, branch, acceptedEntryId, reason }: {
 		}
 	}
 	if (acceptedEntryId !== firstId) {
-		const accepted = cycleEntries.find((entry) => entry.id === acceptedEntryId);
-		if (accepted?.type === "message" && accepted.message.role === "assistant") {
-			const content = accepted.message.content.filter((block) => block.type === "text");
+		const accepted = contextEntries.find(({ sourceEntry }) => sourceEntry.id === acceptedEntryId)
+			?.messages.findLast((message) => message.role === "assistant");
+		if (accepted) {
+			const content = accepted.content.filter((block) => block.type === "text");
 			drafts.push({ type: "context_edit", targetId: acceptedEntryId, replacement: { content } });
 		}
 	}
@@ -218,7 +220,7 @@ Tool calls are blocked for this rewrite, so answer from what you already have.`,
 		}
 
 		const drafts = acceptanceDrafts({
-			clamp: cycle, branch, acceptedEntryId: verdict.entryId, reason: verdict.reason,
+			clamp: cycle, branch, contextEntries: event.context.contextEntries, acceptedEntryId: verdict.entryId, reason: verdict.reason,
 		});
 		cycle = { phase: "idle" };
 		return { entries: [...event.entries, ...drafts] };
