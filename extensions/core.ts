@@ -6,7 +6,7 @@ type Verdict =
 	| { kind: "retry" }
 	| { kind: "accept"; entryId: string; reason: "within-limit" | "schedule-exhausted" };
 
-export type ClampDecision = Verdict | { kind: "accept"; entryId: string; reason: "error" };
+export type ClampDecision = Verdict | { kind: "accept"; entryId: string; reason: "error" | "interrupted" };
 export type AcceptReason = Extract<ClampDecision, { kind: "accept" }>["reason"];
 export type KickbackDetails = { words: number; limit: number; retry: number; totalRetries: number };
 type RecordSummary = { words: number; retries: number; reason: AcceptReason };
@@ -189,7 +189,7 @@ export function parseKickbackDetails(raw: unknown): KickbackDetails | undefined 
 export function parseRecordSummary(raw: unknown): RecordSummary | undefined {
 	if (!isRecord(raw)) return undefined;
 	const { reason, attempts, acceptedEntryId } = raw;
-	if (reason !== "within-limit" && reason !== "schedule-exhausted" && reason !== "error") return undefined;
+	if (reason !== "within-limit" && reason !== "schedule-exhausted" && reason !== "error" && reason !== "interrupted") return undefined;
 	if (typeof acceptedEntryId !== "string" || !Array.isArray(attempts)) return undefined;
 	const entries: unknown[] = attempts;
 	let words: number | undefined;
@@ -218,6 +218,8 @@ export function formatRecord({ words, retries, reason }: RecordSummary): string 
 				: `reply clamp: schedule used up, kept the shortest (${count})`;
 		case "error":
 			return `reply clamp: rewrite failed, kept the shortest (${count})`;
+		case "interrupted":
+			return `reply clamp: interrupted, kept the shortest (${count})`;
 		default: {
 			const exhaustive: never = reason;
 			return exhaustive;

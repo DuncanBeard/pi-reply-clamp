@@ -322,6 +322,91 @@ test("a settle continuation after acceptance cannot start a second cycle in the 
 	assert.deepEqual(conversation(continuation.slice(first.length)), [textMessage("assistant", rewrite), settleNote]);
 });
 
+test("an earlier settle continuation can use tools without starting a clamp cycle", (t) => {
+	const draft = "draft ".repeat(40).trim();
+	const { requests, events, entries } = runPi(t, {
+		extensions: ["./test/settle-note.ts"], env: { NOTE_AT: "1" },
+		steps: [{ text: draft }, blockedRead, { text: "Note answered." }, { text: "Done." }],
+		prompts: ["Give me a summary.", "What comes next?"],
+	});
+
+	assert.deepEqual(kickbacks(entries), []);
+	assert.deepEqual(records(entries), []);
+	const toolEnds = events.filter(({ type }) => type === "tool_execution_end");
+	assert.deepEqual(toolEnds.map(({ isError }) => isError), [false]);
+	assert.equal(requests.length, 4);
+	assert.deepEqual(conversation(requests[1].slice(requests[0].length)), [textMessage("assistant", draft), settleNote]);
+});
+
+const endNote = textMessage("user", "Usage note.");
+test("a pending note on the first reply prevents a clamp cycle", (t) => {
+	const draft = "draft ".repeat(40).trim();
+	const nextPrompt = "What comes next?";
+	const { requests, entries } = runPi(t, {
+		extensions: ["./test/end-note.ts"], env: { END_NOTE_AT: "1" },
+		steps: [{ text: draft }, { text: "Done." }],
+		prompts: ["Give me a summary.", nextPrompt],
+	});
+
+	assert.equal(requests.length, 2);
+	assert.deepEqual(kickbacks(entries), []);
+	assert.deepEqual(records(entries), []);
+	assert.deepEqual(conversation(requests[1].slice(requests[0].length)), [
+		textMessage("assistant", draft), endNote, textMessage("user", nextPrompt),
+	]);
+});
+
+test("a pending note does not keep a draft alongside an accepted rewrite", (t) => {
+	const rewrite = "Short rewrite.";
+	const nextPrompt = "What comes next?";
+	const { requests, history } = runPi(t, {
+		extensions: ["./test/end-note.ts"], env: { END_NOTE_AT: "2" }, saveSession: true,
+		steps: [{ text: "draft ".repeat(40).trim() }, { text: rewrite }, { text: "Done." }],
+		prompts: ["Give me a summary.", nextPrompt],
+	});
+
+	assertAcceptedRewrite(history, 40, 2);
+	assert.equal(requests.length, 3);
+	const [first, , next] = requests;
+	assert.deepEqual(next.slice(0, first.length), first);
+	assert.deepEqual(conversation(next.slice(first.length)), [
+		textMessage("assistant", rewrite), endNote, textMessage("user", nextPrompt),
+	]);
+});
+
+for (const { name, extension, env, note, nextPrompts } of [
+	{
+		name: "a pending note", extension: "end-note", env: { END_NOTE_AT: "2" }, note: endNote,
+		nextPrompts: ["What comes next?"],
+	},
+	{
+		name: "an earlier settle continuation", extension: "settle-note", env: { NOTE_AT: "2" }, note: settleNote,
+		nextPrompts: [],
+	},
+]) {
+	test(`${name} ends a live cycle that would otherwise retry`, (t) => {
+		const draft = "draft ".repeat(40).trim();
+		const rewrite = "rewrite ".repeat(28).trim();
+		const { requests, entries } = runPi(t, {
+			extensions: [`./test/${extension}.ts`], env,
+			steps: [{ text: draft }, { text: rewrite }, { text: "Done." }],
+			prompts: ["Give me a summary.", ...nextPrompts],
+		});
+
+		assert.equal(kickbacks(entries).length, 1);
+		const decisions = records(entries);
+		assert.deepEqual(decisions.map(({ data }) => data.reason), ["interrupted"]);
+		assert.deepEqual(decisions[0].data.attempts.map(({ words }) => words), [40, 28]);
+		assert.equal(decisions[0].data.acceptedEntryId, decisions[0].data.attempts[1].entryId);
+		assert.equal(requests.length, 3);
+		const [first, , next] = requests;
+		assert.deepEqual(next.slice(0, first.length), first);
+		assert.deepEqual(conversation(next.slice(first.length)), [
+			textMessage("assistant", rewrite), note, ...nextPrompts.map((prompt) => textMessage("user", prompt)),
+		]);
+	});
+}
+
 test("an earlier turn's reply cannot become an attempt when the cycle is hidden", (t) => {
 	const earlier = "Earlier reply.";
 	const thinking = "Reasoning about the earlier question.";
@@ -611,6 +696,42 @@ test("a human follow-up drops the cycle, can use tools and gets no kickback", (t
 
 test("a custom follow-up drops the cycle, can use tools and gets no kickback", (t) => {
 	assertRewriteFollowUp(t, true);
+});
+
+test("a turn-end continuation after a rewrite drops the cycle and can use tools", (t) => {
+	const draft = "draft ".repeat(40).trim();
+	const rewrite = "Short rewrite.";
+	const nudge = "You have an open todo: run the tests.";
+	const nextPrompt = "What comes next?";
+	const { requests, events, entries } = runPi(t, {
+		extensions: ["./test/turn-cont.ts"], env: { TURN_CONT_AT: "2" },
+		steps: [
+			{ text: draft },
+			{ text: rewrite },
+			{ toolCall: { name: "read", args: { path: "package.json", limit: 1 } } },
+			{ text: "Tests not run." },
+			{ text: "Done." },
+		],
+		prompts: ["Give me a summary.", nextPrompt],
+	});
+
+	const toolEnds = events.filter(({ type }) => type === "tool_execution_end");
+	assert.deepEqual(toolEnds.map(({ isError }) => isError), [false]);
+	assert.deepEqual(contextEdits(entries), []);
+	assert.deepEqual(records(entries), []);
+	const reminders = kickbacks(entries);
+	assert.equal(reminders.length, 1);
+	assert.equal(requests.length, 5);
+	const [first, , answering, afterTool, next] = requests;
+	assert.deepEqual(conversation(answering.slice(first.length)), [
+		textMessage("assistant", draft), textMessage("user", reminders[0].content),
+		textMessage("assistant", rewrite), textMessage("user", nudge),
+	]);
+	assert.deepEqual(afterTool.slice(0, answering.length), answering);
+	assert.deepEqual(next.slice(0, afterTool.length), afterTool);
+	assert.deepEqual(conversation(next.slice(afterTool.length)), [
+		textMessage("assistant", "Tests not run."), textMessage("user", nextPrompt),
+	]);
 });
 
 test("words in a fenced code block do not trigger a rewrite", (t) => {

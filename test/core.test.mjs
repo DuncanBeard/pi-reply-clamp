@@ -220,6 +220,8 @@ for (const [description, record, line] of [
 		"reply clamp: record only, kept 1,840 words"],
 	["a rewrite failure", { attempts: attempts(1840), acceptedEntryId: "draft", reason: "error" },
 		"reply clamp: rewrite failed, kept the shortest (1,840 words)"],
+	["an interrupted cycle", { attempts: attempts(1840, 612), acceptedEntryId: "retry-1", reason: "interrupted" },
+		"reply clamp: interrupted, kept the shortest (612 words)"],
 ]) {
 	test(`formatRecord describes ${description}`, () => {
 		const summary = parseRecordSummary({ ...recordBase, retryOverage: [0.25, 0.5], ...record });

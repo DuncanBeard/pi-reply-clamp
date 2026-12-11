@@ -1,3 +1,4 @@
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { BoundaryContextPreview, ExtensionAPI, ExtensionContext, SessionBoundaryDraft, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import {
@@ -11,7 +12,7 @@ const recordType = "reply-clamp/record";
 const sessionType = "reply-clamp/session";
 type Cycle =
 	| { phase: "idle" }
-	| { phase: "clamping"; policy: ClampPolicy; model: string; hint: boolean; attempts: [Attempt, ...Attempt[]]; interjected: boolean }
+	| { phase: "clamping"; policy: ClampPolicy; model: string; hint: boolean; attempts: [Attempt, ...Attempt[]]; interjected: boolean; attemptFinished: boolean }
 	| { phase: "done" };
 type Clamping = Extract<Cycle, { phase: "clamping" }>;
 type ContextEntries = BoundaryContextPreview["contextEntries"];
@@ -54,14 +55,18 @@ function modelPolicy({ settings, model, state }: {
 	return model ? resolvePolicy(settings, model.provider, model.id, state.limitOverride) : null;
 }
 
+function isFinishedReply(reply: AssistantMessage): boolean {
+	return (reply.stopReason === "stop" || reply.stopReason === "length") &&
+		!reply.content.some((block) => block.type === "toolCall");
+}
+
 function judgeableNewestReply({ contextEntries, candidates }: { contextEntries: ContextEntries; candidates: readonly SessionEntry[] }) {
 	const newest = candidates.findLast((entry) => entry.type === "message" && entry.message.role === "assistant");
 	if (!newest) return;
 	const entryId = newest.id;
 	const reply = contextEntries.find(({ sourceEntry }) => sourceEntry.id === entryId)
 		?.messages.findLast((message) => message.role === "assistant");
-	if (!reply || (reply.stopReason !== "stop" && reply.stopReason !== "length")) return;
-	if (reply.content.some((block) => block.type === "toolCall") ||
+	if (!reply || !isFinishedReply(reply) ||
 		!reply.content.some((block) => block.type === "text" && block.text.trim().length > 0)) return;
 	return { entryId, reply };
 }
@@ -185,8 +190,15 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("message_start", ({ message }) => {
-		if (cycle.phase === "clamping" && (message.role === "user" || message.role === "custom")) {
+		if (cycle.phase !== "clamping") return;
+		if (message.role === "user" || message.role === "custom" || (message.role === "assistant" && cycle.attemptFinished)) {
 			cycle.interjected = true;
+		}
+	});
+
+	pi.on("message_end", ({ message }) => {
+		if (cycle.phase === "clamping" && message.role === "assistant" && isFinishedReply(message)) {
+			cycle.attemptFinished = true;
 		}
 	});
 
@@ -194,8 +206,10 @@ export default function (pi: ExtensionAPI) {
 		if (cycle.phase === "done" || event.outcome === "aborted" || !run?.state?.enabled) return;
 		const { anchorId, state } = run;
 		const { contextEntries, pendingMessages } = event.context;
-		if (pendingMessages.length > 0 || (cycle.phase === "clamping" && cycle.interjected)) {
-			if (cycle.phase === "clamping") cycle = { phase: "done" };
+		const skipRetry = pendingMessages.length > 0 || event.continue;
+		if (cycle.phase === "idle" && skipRetry) return;
+		if (cycle.phase === "clamping" && cycle.interjected) {
+			cycle = { phase: "done" };
 			return;
 		}
 
@@ -214,7 +228,7 @@ export default function (pi: ExtensionAPI) {
 			if (words <= policy.limitWords) return;
 			cycle = {
 				phase: "clamping", policy, model: `${reply.provider}/${reply.model}`, hint: state.hint,
-				attempts: [{ entryId, words }], interjected: false,
+				attempts: [{ entryId, words }], interjected: false, attemptFinished: false,
 			};
 			cycleEntries = entriesFromAttempt(branch, cycle.attempts[0]);
 		} else if (last) {
@@ -224,9 +238,10 @@ export default function (pi: ExtensionAPI) {
 		const verdict: ClampDecision = !last
 			? { kind: "accept", entryId: shortestAttempt(cycle.attempts).entryId, reason: "error" }
 			: judge(cycle.policy, cycle.attempts);
-		if (verdict.kind === "retry") {
+		if (verdict.kind === "retry" && !skipRetry) {
 			const words = cycle.attempts.at(-1)?.words ?? cycle.attempts[0].words;
 			const { limitWords: limit, retryOverage } = cycle.policy;
+			cycle.attemptFinished = false;
 			return {
 				entries: [...event.entries, {
 					type: "custom_message",
@@ -242,7 +257,11 @@ Tool calls are blocked for this rewrite, so answer from what you already have.`,
 			};
 		}
 
-		const drafts = acceptanceDrafts({ clamp: cycle, cycleEntries, contextEntries, acceptedEntryId: verdict.entryId, reason: verdict.reason });
+		const drafts = acceptanceDrafts({
+			clamp: cycle, cycleEntries, contextEntries,
+			acceptedEntryId: verdict.kind === "accept" ? verdict.entryId : shortestAttempt(cycle.attempts).entryId,
+			reason: verdict.kind === "accept" ? verdict.reason : "interrupted",
+		});
 		cycle = { phase: "done" };
 		if (drafts) return { entries: [...event.entries, ...drafts] };
 	});
