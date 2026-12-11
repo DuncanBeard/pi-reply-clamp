@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { countWords, judge, parseClampCommand, parseSessionState, parseSettings, resolvePolicy } from "../extensions/core.ts";
+import {
+	countWords, formatKickback, formatRecord, judge, parseClampCommand, parseKickbackDetails, parseRecordSummary,
+	parseSessionState, parseSettings, resolvePolicy,
+} from "../extensions/core.ts";
 
 const text = (value) => ({ type: "text", text: value });
 
@@ -177,4 +180,48 @@ test("judge accepts an over-limit draft when the schedule is empty", () => {
 	assert.deepEqual(judge({ limitWords: 100, retryOverage: [] }, attempts(101)), {
 		kind: "accept", entryId: "draft", reason: "schedule-exhausted",
 	});
+});
+
+const kickbackDetails = { words: 1840, limit: 400, retry: 1, totalRetries: 2 };
+
+test("formatKickback shows the word count, limit and position in the schedule", () => {
+	const details = parseKickbackDetails(kickbackDetails);
+	assert.ok(details);
+	assert.equal(formatKickback(details), "reply clamp: 1,840 words, limit 400, asking for a rewrite (retry 1 of 2)");
+	assert.equal(formatKickback({ ...details, limit: 1000, retry: 2 }),
+		"reply clamp: 1,840 words, limit 1,000, asking for a rewrite (retry 2 of 2)");
+});
+
+test("parseKickbackDetails rejects malformed details", () => {
+	for (const raw of [undefined, {}, { ...kickbackDetails, words: "1840" }, { ...kickbackDetails, limit: 0 }, { ...kickbackDetails, retry: 3 }]) {
+		assert.equal(parseKickbackDetails(raw), undefined);
+	}
+});
+
+const recordBase = { model: "faux/scripted", limitWords: 400, hint: false };
+for (const [description, record, line] of [
+	["one retry", { attempts: attempts(1840, 470), acceptedEntryId: "retry-1", reason: "within-limit" },
+		"reply clamp: kept 470 words after 1 retry"],
+	["two retries", { attempts: attempts(1840, 700, 590), acceptedEntryId: "retry-2", reason: "within-limit" },
+		"reply clamp: kept 590 words after 2 retries"],
+	["an exhausted schedule", { attempts: attempts(1840, 612, 900), acceptedEntryId: "retry-1", reason: "schedule-exhausted" },
+		"reply clamp: schedule used up, kept the shortest (612 words)"],
+	["record-only mode", { attempts: attempts(1840), acceptedEntryId: "draft", reason: "schedule-exhausted", retryOverage: [] },
+		"reply clamp: record only, kept 1,840 words"],
+	["a rewrite failure", { attempts: attempts(1840), acceptedEntryId: "draft", reason: "error" },
+		"reply clamp: rewrite failed, kept the shortest (1,840 words)"],
+]) {
+	test(`formatRecord describes ${description}`, () => {
+		const summary = parseRecordSummary({ ...recordBase, retryOverage: [0.25, 0.5], ...record });
+		assert.ok(summary);
+		assert.equal(formatRecord(summary), line);
+	});
+}
+
+test("parseRecordSummary rejects malformed records and unknown accepted entry IDs", () => {
+	const record = { ...recordBase, retryOverage: [0.25], attempts: attempts(1840, 470), acceptedEntryId: "retry-1", reason: "within-limit" };
+	for (const raw of [null, {}, { ...record, retryOverage: [-1] }, { ...record, reason: "aborted" },
+		{ ...record, attempts: attempts(1840, -1) }, { ...record, acceptedEntryId: "missing" }]) {
+		assert.equal(parseRecordSummary(raw), undefined);
+	}
 });

@@ -6,6 +6,10 @@ export type Verdict =
 	| { kind: "retry" }
 	| { kind: "accept"; entryId: string; reason: "within-limit" | "schedule-exhausted" };
 
+export type AcceptReason = Extract<Verdict, { kind: "accept" }>["reason"] | "error";
+export type KickbackDetails = { words: number; limit: number; retry: number; totalRetries: number };
+type RecordSummary = { words: number; retries: number; reason: AcceptReason };
+
 export type ClampSettings = ClampPolicy & {
 	models: [pattern: string, limitWords: number | null][];
 	hint: boolean;
@@ -163,4 +167,62 @@ export function judge(policy: ClampPolicy, attempts: readonly [Attempt, ...Attem
 	if (n !== policy.retryOverage.length) return { kind: "retry" };
 
 	return { kind: "accept", entryId: shortestAttempt(attempts).entryId, reason: "schedule-exhausted" };
+}
+
+function parseWordCount(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+export function parseKickbackDetails(raw: unknown): KickbackDetails | undefined {
+	if (!isRecord(raw)) return undefined;
+	const words = parseWordCount(raw.words);
+	const limit = parsePositiveInteger(raw.limit);
+	const retry = parsePositiveInteger(raw.retry);
+	const totalRetries = parsePositiveInteger(raw.totalRetries);
+	if (words === undefined || limit === undefined || retry === undefined || totalRetries === undefined || retry > totalRetries) {
+		return undefined;
+	}
+	return { words, limit, retry, totalRetries };
+}
+
+export function parseRecordSummary(raw: unknown): RecordSummary | undefined {
+	if (!isRecord(raw)) return undefined;
+	const { model, limitWords, retryOverage, hint, reason, attempts, acceptedEntryId } = raw;
+	if (typeof model !== "string" || parsePositiveInteger(limitWords) === undefined ||
+		parseRetryOverage(retryOverage) === undefined || typeof hint !== "boolean") return undefined;
+	if (reason !== "within-limit" && reason !== "schedule-exhausted" && reason !== "error") return undefined;
+	if (typeof acceptedEntryId !== "string" || !Array.isArray(attempts)) return undefined;
+	const entries: unknown[] = attempts;
+	let words: number | undefined;
+	for (const attempt of entries) {
+		if (!isRecord(attempt) || typeof attempt.entryId !== "string") return undefined;
+		const count = parseWordCount(attempt.words);
+		if (count === undefined) return undefined;
+		if (attempt.entryId === acceptedEntryId) words = count;
+	}
+	if (words !== undefined) return { words, retries: entries.length - 1, reason };
+}
+
+const formatNumber = new Intl.NumberFormat("en-US");
+
+export function formatKickback({ words, limit, retry, totalRetries }: KickbackDetails): string {
+	return `reply clamp: ${formatNumber.format(words)} words, limit ${formatNumber.format(limit)}, asking for a rewrite (retry ${formatNumber.format(retry)} of ${formatNumber.format(totalRetries)})`;
+}
+
+export function formatRecord({ words, retries, reason }: RecordSummary): string {
+	const count = `${formatNumber.format(words)} ${words === 1 ? "word" : "words"}`;
+	switch (reason) {
+		case "within-limit":
+			return retries === 0 ? `reply clamp: kept ${count}`
+				: `reply clamp: kept ${count} after ${formatNumber.format(retries)} ${retries === 1 ? "retry" : "retries"}`;
+		case "schedule-exhausted":
+			return retries === 0 ? `reply clamp: record only, kept ${count}`
+				: `reply clamp: schedule used up, kept the shortest (${count})`;
+		case "error":
+			return `reply clamp: rewrite failed, kept the shortest (${count})`;
+		default: {
+			const exhaustive: never = reason;
+			return exhaustive;
+		}
+	}
 }

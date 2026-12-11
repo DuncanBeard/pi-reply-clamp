@@ -1,16 +1,18 @@
 import type { BoundaryContextPreview, ExtensionAPI, ExtensionContext, SessionBoundaryDraft, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 import {
-	countWords, judge, parseClampCommand, parseSessionState, parseSettings, resolvePolicy, shortestAttempt,
-	type Attempt, type ClampPolicy, type ClampSettings, type SessionState, type Verdict,
+	countWords, formatKickback, formatRecord, judge, parseClampCommand, parseKickbackDetails, parseRecordSummary,
+	parseSessionState, parseSettings, resolvePolicy, shortestAttempt,
+	type AcceptReason, type Attempt, type ClampPolicy, type ClampSettings, type KickbackDetails, type SessionState, type Verdict,
 } from "./core.ts";
 
 const kickbackType = "reply-clamp/kickback";
+const recordType = "reply-clamp/record";
 const sessionType = "reply-clamp/session";
 type Cycle =
 	| { phase: "idle" }
 	| { phase: "clamping"; policy: ClampPolicy; model: string; hint: boolean; attempts: [Attempt, ...Attempt[]] };
 type Clamping = Extract<Cycle, { phase: "clamping" }>;
-type AcceptReason = Extract<Verdict, { kind: "accept" }>["reason"] | "error";
 
 function stateForBranch(branch: readonly SessionEntry[], defaultHint: boolean): SessionState {
 	const entry = branch.findLast((entry) => entry.type === "custom" && entry.customType === sessionType);
@@ -65,7 +67,7 @@ function acceptanceDrafts({ clamp, branch, acceptedEntryId, reason }: {
 	}
 	drafts.push({
 		type: "custom",
-		customType: "reply-clamp/record",
+		customType: recordType,
 		data: { model, ...policy, hint, attempts, acceptedEntryId, reason },
 	});
 	return drafts;
@@ -75,6 +77,16 @@ export default function (pi: ExtensionAPI) {
 	let cycle: Cycle = { phase: "idle" };
 	let sessionState: SessionState | undefined;
 	let runState: SessionState | undefined;
+
+	pi.registerMessageRenderer(kickbackType, (message, { outputPad }, theme) => {
+		const details = parseKickbackDetails(message.details);
+		return details ? new Text(theme.fg("dim", formatKickback(details)), outputPad, 0) : undefined;
+	});
+
+	pi.registerEntryRenderer(recordType, (entry, _options, theme) => {
+		const record = parseRecordSummary(entry.data);
+		return record ? new Text(theme.fg("dim", formatRecord(record)), 1, 0) : undefined;
+	});
 
 	pi.on("session_start", (_event, ctx) => {
 		const { settings, problems } = parseSettings(pi.getSettings());
@@ -176,7 +188,7 @@ export default function (pi: ExtensionAPI) {
 					type: "custom_message",
 					customType: kickbackType,
 					display: true,
-					details: { words, limit, retry: cycle.attempts.length, totalRetries: retryOverage.length },
+					details: { words, limit, retry: cycle.attempts.length, totalRetries: retryOverage.length } satisfies KickbackDetails,
 					content: `Your reply is ${words} words. The limit is ${limit} words, not counting fenced code blocks.
 Rewrite it in at most ${limit} words. Keep the facts, decisions and next steps the user needs.
 Write it as your first and only answer to the user's last message.
