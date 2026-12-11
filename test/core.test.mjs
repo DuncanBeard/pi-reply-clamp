@@ -1,0 +1,147 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { countWords, judge, parseSettings, resolvePolicy } from "../extensions/core.ts";
+
+const text = (value) => ({ type: "text", text: value });
+
+for (const [description, prose, words] of [
+	["plain prose across whitespace", "One two\nthree\tfour.", 4],
+	["Unicode letters and numbers but not emoji or punctuation", "猫 — ٥ 🙂 déjà ¼", 4],
+	["an unclosed fence with the wrong closing character", "Before\n```js\nnot counted\n~~~\nstill inside", 1],
+	["a tilde fence with CRLF line endings", "First\r\n~~~txt\r\nnot counted\r\n~~~\r\nLast", 2],
+	["a longer closing fence but not a shorter one", "First\n````js\nnot counted\n```\nstill inside\n`````\nLast", 2],
+	["bullets and a table without their punctuation", "- red\n- blue\n| Food | Drink |\n| --- | --- |\n| Rice | Tea |", 6],
+	["inline code", "Run `node --test`.", 3],
+	["code indented by four spaces, even with fence markers", "    ```\n    return value;\n    ```\nAfter", 3],
+]) {
+	test(`countWords handles ${description}`, () => {
+		assert.equal(countWords([text(prose)]), words);
+	});
+}
+
+test("countWords joins text blocks with newlines and removes both fence lines", () => {
+	assert.equal(countWords([
+		text("Count this"),
+		text("   ```js\nnot counted"),
+		text("   ``` also skipped\nCount that"),
+	]), 4);
+});
+
+test("countWords ignores thinking and tool calls in an assistant message", () => {
+	assert.equal(countWords({
+		role: "assistant",
+		content: [
+			text("Hello"),
+			{ type: "thinking", thinking: "Do not count this." },
+			{ type: "toolCall", id: "call-1", name: "search", arguments: { query: "Do not count this either." } },
+			text("reader"),
+		],
+	}), 2);
+});
+
+const defaults = { limitWords: 400, retryOverage: [0.25, 0.5], models: [], hint: false, scope: "interactive" };
+
+test("missing settings get defaults without problems", () => {
+	for (const raw of [{ limitWords: 10 }, { replyClamp: {} }]) {
+		const { settings, problems } = parseSettings(raw);
+		assert.deepEqual(settings, defaults);
+		assert.deepEqual(problems, []);
+		assert.deepEqual(resolvePolicy(settings, "faux", "scripted", null), {
+			limitWords: 400, retryOverage: [0.25, 0.5],
+		});
+	}
+});
+
+test("a non-object replyClamp reports a problem and uses defaults", () => {
+	const { settings, problems } = parseSettings({ replyClamp: null });
+	assert.deepEqual(settings, defaults);
+	assert.equal(problems.length, 1);
+	assert.match(problems[0], /replyClamp.*object/);
+});
+
+for (const [field, invalidValues] of [
+	["limitWords", [0, -1, 1.5, "12", Infinity]],
+	["retryOverage", [{ 0: 0.25 }, [0, -0.5], [Infinity], [NaN], ["0.25"], Array(1)]],
+	["models", [null, [], { "faux/valid": 30, "faux/invalid": -1 }, { "faux/*": "30" }]],
+	["hint", [null, "true", 1]],
+	["scope", [true, "background"]],
+]) {
+	test(`an invalid ${field} uses only its own default`, () => {
+		const config = { limitWords: 90, retryOverage: [0, 0.75], models: { "faux/*": 30 }, hint: true, scope: "all" };
+		for (const value of invalidValues) {
+			const { settings, problems } = parseSettings({ replyClamp: { ...config, [field]: value } });
+			assert.deepEqual(settings, { ...config, models: [["faux/*", 30]], [field]: defaults[field] });
+			assert.equal(problems.length, 1);
+			assert.ok(problems[0].startsWith(`replyClamp.${field}`));
+		}
+	});
+}
+
+test("resolvePolicy keeps valid settings when other fields are invalid", () => {
+	const { settings, problems } = parseSettings({ replyClamp: { limitWords: 0, hint: "off", retryOverage: [0] } });
+	assert.equal(problems.length, 2);
+	assert.ok(problems.some((problem) => problem.startsWith("replyClamp.limitWords")));
+	assert.ok(problems.some((problem) => problem.startsWith("replyClamp.hint")));
+	assert.deepEqual(resolvePolicy(settings, "faux", "scripted", null), { limitWords: 400, retryOverage: [0] });
+});
+
+test("resolvePolicy uses the first match in object order, not the most specific match", () => {
+	for (const [models, limitWords] of [
+		[{ "faux/*": 80, "faux/scripted": 50 }, 80],
+		[{ "faux/scripted": 50, "faux/*": 80 }, 50],
+	]) {
+		const { settings, problems } = parseSettings({ replyClamp: { models } });
+		assert.deepEqual(problems, []);
+		assert.deepEqual(resolvePolicy(settings, "faux", "scripted", null), { limitWords, retryOverage: [0.25, 0.5] });
+	}
+});
+
+test("resolvePolicy matches the whole provider/model string with only * as a wildcard", () => {
+	const literal = "[dev]+(beta)?^$|\\name";
+	const { settings } = parseSettings({
+		replyClamp: { models: { "faux/gpt.*": 50, "faux/pre*post": 60, [`faux/${literal}`]: 70 } },
+	});
+	for (const [provider, model, limitWords] of [
+		["faux", "gpt.5/pro", 50],
+		["faux", "gptX5", 400],
+		["faux", "not-gpt.5", 400],
+		["other", "gpt.5", 400],
+		["faux", "pre-mid-post", 60],
+		["faux", "prepost", 60],
+		["faux", "pre-mid-posted", 400],
+		["faux", literal, 70],
+	]) {
+		assert.deepEqual(resolvePolicy(settings, provider, model, null), { limitWords, retryOverage: [0.25, 0.5] }, `${provider}/${model}`);
+	}
+});
+
+test("a session override applies to disabled and enabled models without changing the schedule", () => {
+	const { settings, problems } = parseSettings({ replyClamp: { retryOverage: [], models: { "local/*": null, "local/scripted": 90 } } });
+	assert.deepEqual(problems, []);
+	assert.equal(resolvePolicy(settings, "local", "scripted", null), null);
+	assert.deepEqual(resolvePolicy(settings, "local", "scripted", 35), { limitWords: 35, retryOverage: [] });
+	assert.deepEqual(resolvePolicy(settings, "other", "scripted", 35), { limitWords: 35, retryOverage: [] });
+});
+
+const policy = { limitWords: 100, retryOverage: [0.25, 0.5] };
+const attempts = (...counts) => counts.map((words, index) => ({ entryId: ["draft", "retry-1", "retry-2"][index], words }));
+
+for (const [description, counts, verdict] of [
+	["accepts the draft at the 100-word limit", [100], { kind: "accept", entryId: "draft", reason: "within-limit" }],
+	["asks for a first retry above the 100-word limit", [101], { kind: "retry" }],
+	["accepts retry 1 at the 125-word ceiling", [170, 125], { kind: "accept", entryId: "retry-1", reason: "within-limit" }],
+	["asks for a second retry above the 125-word ceiling", [170, 126], { kind: "retry" }],
+	["accepts retry 2 at the 150-word ceiling even if earlier attempts were shorter", [124, 126, 150], { kind: "accept", entryId: "retry-2", reason: "within-limit" }],
+	["keeps the shortest attempt when retry 2 exceeds 150 words", [170, 140, 151], { kind: "accept", entryId: "retry-1", reason: "schedule-exhausted" }],
+	["keeps the earlier attempt on a tie for shortest", [155, 155, 160], { kind: "accept", entryId: "draft", reason: "schedule-exhausted" }],
+]) {
+	test(`judge ${description}`, () => {
+		assert.deepEqual(judge(policy, attempts(...counts)), verdict);
+	});
+}
+
+test("judge accepts an over-limit draft when the schedule is empty", () => {
+	assert.deepEqual(judge({ limitWords: 100, retryOverage: [] }, attempts(101)), {
+		kind: "accept", entryId: "draft", reason: "schedule-exhausted",
+	});
+});

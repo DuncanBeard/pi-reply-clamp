@@ -1,0 +1,128 @@
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+
+export type ClampPolicy = { limitWords: number; retryOverage: number[] };
+export type Attempt = { entryId: string; words: number };
+export type Verdict =
+	| { kind: "retry" }
+	| { kind: "accept"; entryId: string; reason: "within-limit" | "schedule-exhausted" };
+
+export type ClampSettings = ClampPolicy & {
+	models: [pattern: string, limitWords: number | null][];
+	hint: boolean;
+	scope: "interactive" | "all";
+};
+
+export function countWords(message: AssistantMessage | readonly AssistantMessage["content"][number][]): number {
+	const blocks = "content" in message ? message.content : message;
+	const text = blocks.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+	let fence: string | undefined;
+	let words = 0;
+
+	for (const line of text.split(/\r\n?|\n/)) {
+		const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+		if (fence !== undefined) {
+			if (marker?.startsWith(fence)) fence = undefined;
+			continue;
+		}
+		if (marker !== undefined) {
+			fence = marker;
+			continue;
+		}
+		for (const token of line.split(/\s+/)) {
+			if (/[\p{L}\p{N}]/u.test(token)) words++;
+		}
+	}
+	return words;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parsePositiveInteger(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+function parseRetryOverage(value: unknown): number[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const entries: unknown[] = value;
+	const schedule: number[] = [];
+	for (const entry of entries) {
+		if (typeof entry !== "number" || !Number.isFinite(entry) || entry < 0) return undefined;
+		schedule.push(entry);
+	}
+	return schedule;
+}
+
+function parseModels(value: unknown): ClampSettings["models"] | undefined {
+	if (!isRecord(value)) return undefined;
+	const models: ClampSettings["models"] = [];
+	for (const [pattern, limit] of Object.entries(value)) {
+		const parsed = limit === null ? null : parsePositiveInteger(limit);
+		if (parsed === undefined) return undefined;
+		models.push([pattern, parsed]);
+	}
+	return models;
+}
+
+export function parseSettings(raw: unknown): { settings: ClampSettings; problems: string[] } {
+	const settings: ClampSettings = { limitWords: 400, retryOverage: [0.25, 0.5], models: [], hint: false, scope: "interactive" };
+	const problems: string[] = [];
+	if (!isRecord(raw) || !Object.hasOwn(raw, "replyClamp")) return { settings, problems };
+	const config = raw["replyClamp"];
+	if (!isRecord(config)) return { settings, problems: ["replyClamp must be an object."] };
+
+	const readField = <K extends keyof ClampSettings>({ key, parse, expected }: {
+		key: K;
+		parse: (value: unknown) => ClampSettings[K] | undefined;
+		expected: string;
+	}): void => {
+		if (!Object.hasOwn(config, key)) return;
+		const value = parse(config[key]);
+		if (value === undefined) problems.push(`replyClamp.${key} must be ${expected}.`);
+		else settings[key] = value;
+	};
+
+	readField({ key: "limitWords", parse: parsePositiveInteger, expected: "a positive integer" });
+	readField({ key: "retryOverage", parse: parseRetryOverage, expected: "an array of finite, non-negative numbers" });
+	readField({ key: "models", parse: parseModels, expected: "an object whose values are positive integers or null" });
+	readField({ key: "hint", parse: (value) => typeof value === "boolean" ? value : undefined, expected: "a boolean" });
+	readField({
+		key: "scope",
+		parse: (value) => value === "interactive" || value === "all" ? value : undefined,
+		expected: '"interactive" or "all"',
+	});
+	return { settings, problems };
+}
+
+export function resolvePolicy(
+	settings: ClampSettings,
+	provider: string,
+	modelId: string,
+	sessionOverride: number | null,
+): ClampPolicy | null {
+	const { retryOverage } = settings;
+	if (sessionOverride !== null) return { limitWords: sessionOverride, retryOverage };
+
+	const model = `${provider}/${modelId}`;
+	for (const [pattern, limitWords] of settings.models) {
+		const source = pattern.split(/\*+/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*");
+		if (new RegExp(`^${source}$`, "su").test(model)) {
+			return limitWords === null ? null : { limitWords, retryOverage };
+		}
+	}
+	return { limitWords: settings.limitWords, retryOverage };
+}
+
+export function judge(policy: ClampPolicy, attempts: readonly [Attempt, ...Attempt[]]): Verdict {
+	const n = attempts.length - 1;
+	const last = attempts[n] ?? attempts[0];
+	const overage = n === 0 ? 0 : policy.retryOverage[n - 1];
+	if (overage !== undefined && last.words <= policy.limitWords * (1 + overage)) {
+		return { kind: "accept", entryId: last.entryId, reason: "within-limit" };
+	}
+	if (n !== policy.retryOverage.length) return { kind: "retry" };
+
+	const shortest = attempts.reduce((best, attempt) => attempt.words < best.words ? attempt : best);
+	return { kind: "accept", entryId: shortest.entryId, reason: "schedule-exhausted" };
+}
