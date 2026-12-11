@@ -32,10 +32,13 @@ function modelPolicy({ settings, model, state }: {
 	return model ? resolvePolicy(settings, model.provider, model.id, state.limitOverride) : null;
 }
 
-function lastReply({ contextEntries }: BoundaryContextPreview) {
+function lastJudgeableReply({ contextEntries }: BoundaryContextPreview) {
 	const projected = contextEntries.findLast(({ messages }) => messages.some((message) => message.role === "assistant"));
 	const reply = projected?.messages.findLast((message) => message.role === "assistant");
-	if (projected && reply) return { entryId: projected.sourceEntry.id, reply };
+	if (!projected || !reply || (reply.stopReason !== "stop" && reply.stopReason !== "length")) return;
+	if (!reply.content.some((block) => block.type === "text" && block.text.trim().length > 0) ||
+		reply.content.some((block) => block.type === "toolCall")) return;
+	return { entryId: projected.sourceEntry.id, reply };
 }
 
 function acceptanceDrafts({ clamp, branch, acceptedEntryId, reason }: {
@@ -154,13 +157,12 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("agent_before_settle", (event, ctx) => {
 		if (event.outcome === "aborted") return;
-		const last = event.outcome === "completed" ? lastReply(event.context) : undefined;
-		if (last?.reply.content.some((block) => block.type === "toolCall")) return;
+		const candidate = event.outcome === "completed" ? lastJudgeableReply(event.context) : undefined;
+		const last = cycle.phase === "clamping" && cycle.attempts.some(({ entryId }) => entryId === candidate?.entryId)
+			? undefined : candidate;
 		if (cycle.phase === "idle") {
 			if (!runState?.enabled || !last) return;
 			const { entryId, reply } = last;
-			if (reply.stopReason !== "stop" && reply.stopReason !== "length") return;
-			if (!reply.content.some((block) => block.type === "text")) return;
 
 			const { settings } = parseSettings(pi.getSettings());
 			if (!scopeAllows(settings.scope, ctx.hasUI)) return;
@@ -172,12 +174,11 @@ export default function (pi: ExtensionAPI) {
 				phase: "clamping", policy, model: `${reply.provider}/${reply.model}`, hint: runState.hint,
 				attempts: [{ entryId, words }],
 			};
-		} else if (event.outcome === "completed") {
-			if (!last || cycle.attempts.some(({ entryId }) => entryId === last.entryId)) return;
+		} else if (last) {
 			cycle.attempts.push({ entryId: last.entryId, words: countWords(last.reply) });
 		}
 
-		const verdict: Verdict | { kind: "accept"; entryId: string; reason: "error" } = event.outcome === "error"
+		const verdict: Verdict | { kind: "accept"; entryId: string; reason: "error" } = !last
 			? { kind: "accept", entryId: shortestAttempt(cycle.attempts).entryId, reason: "error" }
 			: judge(cycle.policy, cycle.attempts);
 		if (verdict.kind === "retry") {

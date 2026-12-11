@@ -184,6 +184,33 @@ test("an exhausted schedule keeps the shortest of three attempts", (t) => {
 	assert.equal(decisions[0].data.acceptedEntryId, decisions[0].data.attempts[1].entryId);
 });
 
+test("an empty rewrite fails the cycle and leaves the original reply in context", (t) => {
+	const draft = "draft ".repeat(40).trim();
+	const thinking = "Reasoning about the original question.";
+	const nextPrompt = "What comes next?";
+	const { requests, entries, history } = runPi(t, {
+		steps: [{ text: draft, thinking }, { text: "" }, { text: "Done." }],
+		prompts: ["Give me a summary.", nextPrompt],
+		saveSession: true,
+	});
+
+	assert.equal(requests.length, 3);
+	const [first, retry, next] = requests;
+	const original = history.find((entry) => entry.type === "message" && entry.message.role === "assistant");
+	assert.ok(original);
+	const decisions = records(entries);
+	assert.equal(decisions.length, 1);
+	assert.equal(decisions[0].data.reason, "error");
+	assert.equal(decisions[0].data.acceptedEntryId, original.id);
+	assert.deepEqual(decisions[0].data.attempts, [{ entryId: original.id, words: 40 }]);
+	assert.deepEqual(next.slice(0, first.length), first);
+	assert.deepEqual(next.slice(first.length, -1), retry.slice(first.length, -1));
+	assert.deepEqual(conversation(next.slice(first.length)), [
+		{ role: "assistant", content: [{ type: "thinking", thinking }, { type: "text", text: draft }] },
+		textMessage("user", nextPrompt),
+	]);
+});
+
 test("a tool call during a rewrite is blocked and neither call nor result reach the next prompt", (t) => {
 	const draft = "draft ".repeat(40).trim();
 	const rewrite = "first rewrite ".repeat(11).trim();
