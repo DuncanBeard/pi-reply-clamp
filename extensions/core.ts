@@ -12,6 +12,32 @@ export type ClampSettings = ClampPolicy & {
 	scope: "interactive" | "all";
 };
 
+export type SessionState = { enabled: boolean; limitOverride: number | null; hint: boolean };
+type ClampCommand =
+	| { kind: "status" }
+	| { kind: "enabled"; enabled: boolean }
+	| { kind: "limit"; limitWords: number }
+	| { kind: "reset" }
+	| { kind: "hint"; hint: boolean }
+	| { kind: "invalid" };
+
+export function parseClampCommand(args: string): ClampCommand {
+	const command = args.trim().replace(/\s+/g, " ");
+	switch (command) {
+		case "": return { kind: "status" };
+		case "on":
+		case "off": return { kind: "enabled", enabled: command === "on" };
+		case "reset": return { kind: "reset" };
+		case "hint on":
+		case "hint off": return { kind: "hint", hint: command === "hint on" };
+	}
+	if (/^\d+$/.test(command)) {
+		const limitWords = Number(command);
+		if (Number.isSafeInteger(limitWords) && limitWords > 0) return { kind: "limit", limitWords };
+	}
+	return { kind: "invalid" };
+}
+
 export function countWords(message: AssistantMessage | readonly AssistantMessage["content"][number][]): number {
 	const blocks = "content" in message ? message.content : message;
 	const text = blocks.filter((block) => block.type === "text").map((block) => block.text).join("\n");
@@ -41,6 +67,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function parsePositiveInteger(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+export function parseSessionState(raw: unknown): SessionState | undefined {
+	if (!isRecord(raw)) return undefined;
+	const { enabled, hint, limitOverride: limit } = raw;
+	if (typeof enabled !== "boolean" || typeof hint !== "boolean") return undefined;
+	const limitOverride = limit === null ? null : parsePositiveInteger(limit);
+	if (limitOverride !== undefined) return { enabled, limitOverride, hint };
 }
 
 function parseRetryOverage(value: unknown): number[] | undefined {

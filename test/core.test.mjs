@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { countWords, judge, parseSettings, resolvePolicy } from "../extensions/core.ts";
+import { countWords, judge, parseClampCommand, parseSessionState, parseSettings, resolvePolicy } from "../extensions/core.ts";
 
 const text = (value) => ({ type: "text", text: value });
 
@@ -121,6 +121,33 @@ test("a session override applies to disabled and enabled models without changing
 	assert.equal(resolvePolicy(settings, "local", "scripted", null), null);
 	assert.deepEqual(resolvePolicy(settings, "local", "scripted", 35), { limitWords: 35, retryOverage: [] });
 	assert.deepEqual(resolvePolicy(settings, "other", "scripted", 35), { limitWords: 35, retryOverage: [] });
+});
+
+test("parseClampCommand recognizes the status, toggles, limit and reset", () => {
+	for (const [args, command] of [
+		["", { kind: "status" }],
+		[" on ", { kind: "enabled", enabled: true }],
+		["off", { kind: "enabled", enabled: false }],
+		["300", { kind: "limit", limitWords: 300 }],
+		["reset", { kind: "reset" }],
+		["hint\t on", { kind: "hint", hint: true }],
+		["hint off", { kind: "hint", hint: false }],
+	]) assert.deepEqual(parseClampCommand(args), command);
+});
+
+test("parseClampCommand rejects extra args and values that aren't positive decimal integers", () => {
+	for (const args of ["help", "on off", "hint", "hint maybe", "hint on off", "0", "-1", "1.5", "1e2", "0x12", "9007199254740993"]) {
+		assert.deepEqual(parseClampCommand(args), { kind: "invalid" }, args);
+	}
+});
+
+test("parseSessionState accepts only well-formed saved state", () => {
+	const saved = { enabled: false, limitOverride: 250, hint: true };
+	assert.deepEqual(parseSessionState(saved), saved);
+	assert.deepEqual(parseSessionState({ ...saved, limitOverride: null }), { ...saved, limitOverride: null });
+	for (const raw of [null, [], {}, { ...saved, enabled: 0 }, { ...saved, hint: "on" }, { ...saved, limitOverride: "250" }, { ...saved, limitOverride: 0 }]) {
+		assert.equal(parseSessionState(raw), undefined);
+	}
 });
 
 const policy = { limitWords: 100, retryOverage: [0.25, 0.5] };

@@ -1,13 +1,34 @@
-import type { BoundaryContextPreview, ExtensionAPI, SessionBoundaryDraft, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { countWords, judge, parseSettings, resolvePolicy, shortestAttempt, type Attempt, type ClampPolicy, type Verdict } from "./core.ts";
+import type { BoundaryContextPreview, ExtensionAPI, ExtensionContext, SessionBoundaryDraft, SessionEntry } from "@earendil-works/pi-coding-agent";
+import {
+	countWords, judge, parseClampCommand, parseSessionState, parseSettings, resolvePolicy, shortestAttempt,
+	type Attempt, type ClampPolicy, type ClampSettings, type SessionState, type Verdict,
+} from "./core.ts";
 
 const kickbackType = "reply-clamp/kickback";
+const sessionType = "reply-clamp/session";
 type Cycle =
 	| { phase: "idle" }
 	| { phase: "clamping"; policy: ClampPolicy; model: string; hint: boolean; attempts: [Attempt, ...Attempt[]] };
 type Clamping = Extract<Cycle, { phase: "clamping" }>;
 type AcceptReason = Extract<Verdict, { kind: "accept" }>["reason"] | "error";
-type SessionState = { enabled: boolean; limitOverride: number | null; hint: boolean };
+
+function stateForBranch(branch: readonly SessionEntry[], defaultHint: boolean): SessionState {
+	const entry = branch.findLast((entry) => entry.type === "custom" && entry.customType === sessionType);
+	const saved = entry?.type === "custom" ? parseSessionState(entry.data) : undefined;
+	return saved ?? { enabled: true, limitOverride: null, hint: defaultHint };
+}
+
+function scopeAllows(scope: ClampSettings["scope"], hasUI: boolean): boolean {
+	return scope === "all" || (hasUI && process.env.PI_SUBAGENT_ID === undefined);
+}
+
+function modelPolicy({ settings, model, state }: {
+	settings: ClampSettings;
+	model: ExtensionContext["model"];
+	state: SessionState;
+}): ClampPolicy | null {
+	return model ? resolvePolicy(settings, model.provider, model.id, state.limitOverride) : null;
+}
 
 function lastReply({ contextEntries }: BoundaryContextPreview) {
 	const projected = contextEntries.findLast(({ messages }) => messages.some((message) => message.role === "assistant"));
@@ -24,7 +45,7 @@ function acceptanceDrafts({ clamp, branch, acceptedEntryId, reason }: {
 	const { model, policy, hint, attempts } = clamp;
 	const drafts: SessionBoundaryDraft[] = [];
 	const firstId = attempts[0].entryId;
-	const start = policy.retryOverage.length === 0 ? -1 : branch.findIndex((entry) => entry.id === firstId);
+	const start = branch.findIndex((entry) => entry.id === firstId);
 	const cycleEntries = start < 0 ? [] : branch.slice(start);
 	for (const entry of cycleEntries) {
 		if (entry.id === acceptedEntryId) continue;
@@ -53,11 +74,70 @@ function acceptanceDrafts({ clamp, branch, acceptedEntryId, reason }: {
 export default function (pi: ExtensionAPI) {
 	let cycle: Cycle = { phase: "idle" };
 	let sessionState: SessionState | undefined;
+	let runState: SessionState | undefined;
 
 	pi.on("session_start", (_event, ctx) => {
 		const { settings, problems } = parseSettings(pi.getSettings());
-		sessionState = { enabled: true, limitOverride: null, hint: settings.hint };
-		for (const problem of problems) ctx.ui.notify(problem, "warning");
+		sessionState = stateForBranch(ctx.sessionManager.getBranch(), settings.hint);
+		if (ctx.hasUI) for (const problem of problems) ctx.ui.notify(problem, "warning");
+	});
+
+	pi.on("session_tree", (_event, ctx) => {
+		const { settings } = parseSettings(pi.getSettings());
+		sessionState = stateForBranch(ctx.sessionManager.getBranch(), settings.hint);
+	});
+
+	pi.registerCommand("clamp", {
+		description: "Show or change the session's reply clamp",
+		getArgumentCompletions: (prefix) => {
+			const matches = ["on", "off", "reset", "hint on", "hint off"].filter((value) => value.startsWith(prefix));
+			return matches.length ? matches.map((value) => ({ value, label: value })) : null;
+		},
+		handler: async (args, ctx) => {
+			const state = sessionState;
+			if (!state) return;
+			const command = parseClampCommand(args);
+			let next: SessionState;
+			switch (command.kind) {
+				case "status": {
+					if (!ctx.hasUI) return;
+					const { settings } = parseSettings(pi.getSettings());
+					const policy = modelPolicy({ settings, model: ctx.model, state });
+					const limit = policy ? `limit ${policy.limitWords} words, retry overage ${JSON.stringify(policy.retryOverage)}`
+						: ctx.model ? "off for this model" : "no model selected";
+					ctx.ui.notify(`reply clamp: ${state.enabled ? "enabled" : "disabled"}; ${limit}; hint ${state.hint ? "on" : "off"}; scope ${settings.scope}`, "info");
+					return;
+				}
+				case "invalid":
+					if (ctx.hasUI) ctx.ui.notify("Usage: /clamp [on | off | <positive integer> | reset | hint on | hint off]", "warning");
+					return;
+				case "enabled": next = { ...state, enabled: command.enabled }; break;
+				case "limit": next = { ...state, limitOverride: command.limitWords }; break;
+				case "reset": next = { ...state, limitOverride: null }; break;
+				case "hint": next = { ...state, hint: command.hint }; break;
+				default: {
+					const exhaustive: never = command;
+					return exhaustive;
+				}
+			}
+			if (next.enabled === state.enabled && next.limitOverride === state.limitOverride && next.hint === state.hint) return;
+			pi.appendEntry(sessionType, next);
+			sessionState = next;
+		},
+	});
+
+	pi.on("before_agent_start", (event, ctx) => {
+		runState = sessionState;
+		const { sections } = event.systemPromptOptions;
+		if (runState?.enabled && runState.hint) {
+			const { settings } = parseSettings(pi.getSettings());
+			const policy = modelPolicy({ settings, model: ctx.model, state: runState });
+			if (policy && scopeAllows(settings.scope, ctx.hasUI)) {
+				sections["reply-length"] = `Keep each final reply under ${policy.limitWords} words, not counting fenced code blocks.`;
+				return;
+			}
+		}
+		delete sections["reply-length"];
 	});
 
 	pi.on("agent_before_settle", (event, ctx) => {
@@ -65,19 +145,19 @@ export default function (pi: ExtensionAPI) {
 		const last = event.outcome === "completed" ? lastReply(event.context) : undefined;
 		if (last?.reply.content.some((block) => block.type === "toolCall")) return;
 		if (cycle.phase === "idle") {
-			if (!sessionState?.enabled || !last) return;
+			if (!runState?.enabled || !last) return;
 			const { entryId, reply } = last;
 			if (reply.stopReason !== "stop" && reply.stopReason !== "length") return;
 			if (!reply.content.some((block) => block.type === "text")) return;
 
 			const { settings } = parseSettings(pi.getSettings());
-			if (settings.scope === "interactive" && (!ctx.hasUI || process.env.PI_SUBAGENT_ID !== undefined)) return;
-			const policy = resolvePolicy(settings, reply.provider, reply.model, sessionState.limitOverride);
+			if (!scopeAllows(settings.scope, ctx.hasUI)) return;
+			const policy = resolvePolicy(settings, reply.provider, reply.model, runState.limitOverride);
 			if (!policy) return;
 			const words = countWords(reply);
 			if (words <= policy.limitWords) return;
 			cycle = {
-				phase: "clamping", policy, model: `${reply.provider}/${reply.model}`, hint: sessionState.hint,
+				phase: "clamping", policy, model: `${reply.provider}/${reply.model}`, hint: runState.hint,
 				attempts: [{ entryId, words }],
 			};
 		} else if (event.outcome === "completed") {
@@ -121,5 +201,6 @@ Tool calls are blocked for this rewrite, so answer from what you already have.`,
 
 	pi.on("agent_settled", () => {
 		cycle = { phase: "idle" };
+		runState = undefined;
 	});
 }

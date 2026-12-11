@@ -1,6 +1,6 @@
 import { appendFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { fauxAssistantMessage, fauxProvider, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxText, fauxThinking, fauxToolCall, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { Check } from "typebox/value";
 
@@ -30,8 +30,8 @@ export default function (pi: ExtensionAPI) {
 				return fauxAssistantMessage(fauxToolCall(step.toolCall.name, step.toolCall.args), { stopReason: "toolUse" });
 			}
 			if ("reportSystem" in step) {
-				const system = JSON.stringify(context.messages.filter((m) => m.role === "system"));
-				return fauxAssistantMessage(fauxText("SYSTEM:" + system));
+				const system = getCurrentSystemPrompt(context.messages);
+				return fauxAssistantMessage([fauxThinking(system), fauxText("System prompt reported.")]);
 			}
 			const text = fauxText(step.text);
 			return fauxAssistantMessage(step.thinking === undefined ? text : [fauxThinking(step.thinking), text]);

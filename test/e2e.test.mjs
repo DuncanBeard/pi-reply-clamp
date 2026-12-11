@@ -24,7 +24,7 @@ function requestDump(requests) {
 	]).join("\n");
 }
 
-function runPi(t, { steps, prompts, settings, saveSession = false }) {
+function runPi(t, { steps, prompts, settings, saveSession = false, sessionFile }) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-reply-clamp-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const log = join(dir, "requests.log");
@@ -33,9 +33,11 @@ function runPi(t, { steps, prompts, settings, saveSession = false }) {
 	writeFileSync(join(dir, "settings.json"), JSON.stringify({
 		replyClamp: { scope: "all", limitWords: 20, ...settings },
 	}));
+	const sessionArgs = sessionFile ? ["--session", sessionFile]
+		: saveSession ? ["--session-dir", sessionDir] : ["--no-session"];
 	const args = [
 		"--mode", "json", "-ne",
-		...(saveSession ? ["--session-dir", sessionDir] : ["--no-session"]),
+		...sessionArgs,
 		"-e", "./test/faux-provider.ts", "-e", ".",
 		"--provider", "faux", "--model", "scripted",
 		...prompts,
@@ -62,8 +64,9 @@ function runPi(t, { steps, prompts, settings, saveSession = false }) {
 
 	const files = readdirSync(sessionDir, { recursive: true }).filter((file) => file.endsWith(".jsonl"));
 	assert.equal(files.length, 1);
-	const history = readJsonLines(readFileSync(join(sessionDir, files[0]), "utf8"));
-	return { requests, events, entries, history };
+	const savedFile = join(sessionDir, files[0]);
+	const history = readJsonLines(readFileSync(savedFile, "utf8"));
+	return { requests, events, entries, history, sessionFile: savedFile };
 }
 
 const conversation = (messages) => messages.map(({ role, content }) => ({ role, content }));
@@ -226,6 +229,67 @@ test("words in a fenced code block do not trigger a rewrite", (t) => {
 	assertSingleReply(run, reply);
 	assert.deepEqual(kickbacks(run.entries), []);
 	assert.deepEqual(records(run.entries), []);
+});
+
+test("/clamp off lets an over-limit reply pass without a kickback or record", (t) => {
+	const reply = "draft ".repeat(40).trim();
+	const prompt = "Give me a summary.";
+	const run = runPi(t, {
+		settings: { hint: true },
+		steps: [{ text: reply }, { text: "A shorter reply." }],
+		prompts: ["/clamp off", prompt],
+	});
+
+	assertSingleReply(run, reply);
+	assert.deepEqual(conversation(run.requests[0].filter(({ role }) => role === "user")), [textMessage("user", prompt)]);
+	assert.equal(run.requests[0][0].sections["reply-length"], undefined);
+	assert.deepEqual(kickbacks(run.entries), []);
+	assert.deepEqual(records(run.entries), []);
+});
+
+test("the effective system prompt contains one hint when on and none after hint off", (t) => {
+	const { requests, events } = runPi(t, {
+		settings: { models: { "faux/scripted": null } },
+		steps: [{ reportSystem: true }, { reportSystem: true }],
+		prompts: ["/clamp 80", "/clamp hint on", "First report.", "/clamp hint off", "Second report."],
+	});
+
+	assert.equal(requests.length, 2);
+	const replies = events.filter((event) => event.type === "message_end" && event.message.role === "assistant");
+	assert.equal(replies.length, 2);
+	const [on, off] = replies.map(({ message }) => message.content.find(({ type }) => type === "thinking")?.thinking);
+	assert.ok(on && off, "expected both effective system prompt reports");
+	const section = "<reply-length>\nKeep each final reply under 80 words, not counting fenced code blocks.\n</reply-length>";
+	assert.equal(on.split(section).length - 1, 1);
+	assert.equal(on.split("<reply-length>").length - 1, 1);
+	assert.doesNotMatch(off, /reply-length|not counting fenced code blocks/);
+});
+
+test("a resumed session restores the last clamp state on its branch", (t) => {
+	const initial = runPi(t, {
+		settings: { hint: true },
+		steps: [{ text: "Ready." }],
+		prompts: ["Say hello.", "/clamp 30", "/clamp off", "/clamp reset"],
+		saveSession: true,
+	});
+	assertSingleReply(initial, "Ready.");
+	assert.deepEqual(initial.history
+		.filter((entry) => entry.type === "custom" && entry.customType === "reply-clamp/session")
+		.map(({ data }) => data), [
+		{ enabled: true, limitOverride: 30, hint: true },
+		{ enabled: false, limitOverride: 30, hint: true },
+		{ enabled: false, limitOverride: null, hint: true },
+	]);
+
+	const reply = "draft ".repeat(40).trim();
+	const resumed = runPi(t, {
+		steps: [{ text: reply }, { text: "A shorter reply." }],
+		prompts: ["Give me a summary."],
+		sessionFile: initial.sessionFile,
+	});
+	assertSingleReply(resumed, reply);
+	assert.deepEqual(kickbacks(resumed.entries), []);
+	assert.deepEqual(records(resumed.entries), []);
 });
 
 test("an empty schedule records an over-limit reply without retrying or editing it", (t) => {
