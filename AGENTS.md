@@ -4,9 +4,9 @@ This repo is a pi extension that sends overlong final replies back to the model 
 
 ## Layout
 
-- `extensions/reply-clamp.ts` is the pi entry point. It runs the clamp cycle in an `agent_before_settle` handler, blocks tool calls during a rewrite in a `tool_call` handler, adds the hint section in `before_agent_start`, registers the `/clamp` command and the two renderers, and warns about invalid settings at `session_start`.
+- `extensions/reply-clamp.ts` is the pi entry point. It runs the clamp cycle in `agent_before_settle`, blocks tool calls in `tool_call` while the latest user-role entry is the cycle's kickback, adds the hint section in `before_agent_start`, registers the `/clamp` command and the two renderers, and warns about invalid settings at `session_start`.
 - `extensions/core.ts` holds the pure functions: settings parsing, `resolvePolicy`, `countWords`, `judge`, command parsing and the display lines. It imports only types from pi.
-- `test/core.test.mjs` unit-tests `core.ts`. `test/e2e.test.mjs` runs real `pi --mode json` against a scripted faux model (`test/faux-provider.ts`) and asserts on the request log and the session entries.
+- `test/core.test.mjs` unit-tests `core.ts`. `test/e2e.test.mjs` runs real `pi --mode json` against a scripted faux model (`test/faux-provider.ts`) and asserts on the request log and the session entries. It loads `test/interject.ts` for the follow-up regression and `test/rewrite-projection.ts` for context-edit composition.
 - `README.md` holds the user docs and `CHANGELOG.md` the release notes, which pi shows.
 - `SPEC.md` and `docs/design-notes.md` are the design record. Read `docs/design-notes.md` before you change a decision the spec makes.
 - `SPEC.md`, `docs/`, `test/` and `AGENTS.md` are not published, because the `files` list in `package.json` leaves them out.

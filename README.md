@@ -62,7 +62,7 @@ An invalid field falls back to its default, and an interactive session shows a w
 
 ## Hint
 
-The hint is off by default. When it is on and the clamp applies to the session and the model, the system prompt gets this sentence with the current limit, shown here with the default 400: "Keep each final reply under 400 words, not counting fenced code blocks." Toggling it mid-session can cost one cache miss.
+The hint is off by default. When it is on and the clamp applies to the session and the model, the system prompt gets this sentence with the current limit, shown here with the default 400: "Keep each final reply under 400 words, not counting fenced code blocks." Toggling the hint mid-session costs one cache miss only on models that don't accept mid-conversation system messages.
 
 ## Scope
 
@@ -76,6 +76,7 @@ The long draft still streams. Then a dim line appears for each retry, such as `r
 
 - The long draft shows while it streams.
 - An abort mid-cycle leaves the cycle in the model's context.
+- Sending a message during a rewrite ends the cycle without editing it, leaving the draft, rewrite and kickback in the model's context.
 - Threshold compaction between attempts puts the draft in its summary.
 - On OpenAI Codex over WebSocket, pi sends the full body once after a cycle.
 - A crash mid-cycle leaves the cycle in context, because cycle state lives in memory.
