@@ -204,27 +204,37 @@ test("an earlier extension's redaction survives acceptance of a rewrite", (t) =>
 	assert.equal(records(entries)[0].data.reason, "within-limit");
 });
 
-test("accepting the shortest rewrite does not reveal it if an earlier extension hid it", (t) => {
-	const shortest = "first rewrite ".repeat(14).trim();
-	const last = "second rewrite ".repeat(17).trim();
-	const nextPrompt = "What comes next?";
-	const { requests, entries } = runPi(t, {
-		extensions: ["./test/rewrite-projection.ts"],
-		env: { REWRITE_TARGET: shortest, REWRITE_HIDE_AFTER: last },
-		steps: [{ text: "draft ".repeat(40).trim() }, { text: shortest }, { text: last }, { text: "Done." }],
-		prompts: ["Give me a summary.", nextPrompt],
-	});
+for (const [label, draftWords] of [["draft", 27], ["rewrite", 40]]) {
+	test(`hiding the shortest ${label} leaves the rest of the cycle in context`, (t) => {
+		const draft = "draft ".repeat(draftWords).trim();
+		const rewrite = "first rewrite ".repeat(14).trim();
+		const last = "second rewrite ".repeat(17).trim();
+		const shortest = label === "draft" ? draft : rewrite;
+		const nextPrompt = "What comes next?";
+		const { requests, history } = runPi(t, {
+			saveSession: true,
+			extensions: ["./test/rewrite-projection.ts"],
+			env: { REWRITE_TARGET: shortest, REWRITE_HIDE_AFTER: last },
+			steps: [{ text: draft }, { text: rewrite }, { text: last }, { text: "Done." }],
+			prompts: ["Give me a summary.", nextPrompt],
+		});
 
-	assert.equal(requests.length, 4);
-	const [first, , , next] = requests;
-	assert.deepEqual(next.slice(0, first.length), first);
-	assert.deepEqual(conversation(next.slice(first.length)), [textMessage("user", nextPrompt)]);
-	const { acceptedEntryId, attempts, reason } = records(entries)[0].data;
-	assert.equal(reason, "schedule-exhausted");
-	assert.equal(acceptedEntryId, attempts[1].entryId);
-	assert.deepEqual(contextEdits(entries).filter((edit) => edit.targetId === acceptedEntryId)
-		.map(({ replacement }) => replacement), [null]);
-});
+		assert.equal(requests.length, 4);
+		const [first, , , next] = requests;
+		assert.deepEqual(next.slice(0, first.length), first);
+		assert.deepEqual(conversation(next.slice(first.length).filter(({ role }) => role === "assistant")), [
+			textMessage("assistant", label === "draft" ? rewrite : draft),
+			textMessage("assistant", last),
+		]);
+		const hidden = history.find((entry) => entry.type === "message" && entry.message.role === "assistant" &&
+			entry.message.content.some((block) => block.type === "text" && block.text === shortest));
+		assert.ok(hidden);
+		assert.deepEqual(contextEdits(history).map(({ targetId, replacement }) => ({ targetId, replacement })), [
+			{ targetId: hidden.id, replacement: null },
+		]);
+		assert.deepEqual(records(history), []);
+	});
+}
 
 test("an empty rewrite fails the cycle and leaves the original reply in context", (t) => {
 	const draft = "draft ".repeat(40).trim();

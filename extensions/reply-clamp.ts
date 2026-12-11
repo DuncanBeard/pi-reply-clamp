@@ -55,7 +55,11 @@ function acceptanceDrafts({ clamp, branch, contextEntries, acceptedEntryId, reas
 	contextEntries: BoundaryContextPreview["contextEntries"];
 	acceptedEntryId: string;
 	reason: AcceptReason;
-}): SessionBoundaryDraft[] {
+}): SessionBoundaryDraft[] | undefined {
+	const accepted = contextEntries.find(({ sourceEntry }) => sourceEntry.id === acceptedEntryId)
+		?.messages.findLast((message) => message.role === "assistant");
+	if (!accepted) return;
+
 	const { model, policy, hint, attempts } = clamp;
 	const drafts: SessionBoundaryDraft[] = [];
 	const firstId = attempts[0].entryId;
@@ -71,12 +75,8 @@ function acceptanceDrafts({ clamp, branch, contextEntries, acceptedEntryId, reas
 		}
 	}
 	if (acceptedEntryId !== firstId) {
-		const accepted = contextEntries.find(({ sourceEntry }) => sourceEntry.id === acceptedEntryId)
-			?.messages.findLast((message) => message.role === "assistant");
-		if (accepted) {
-			const content = accepted.content.filter((block) => block.type === "text");
-			drafts.push({ type: "context_edit", targetId: acceptedEntryId, replacement: { content } });
-		}
+		const content = accepted.content.filter((block) => block.type === "text");
+		drafts.push({ type: "context_edit", targetId: acceptedEntryId, replacement: { content } });
 	}
 	drafts.push({
 		type: "custom",
@@ -224,7 +224,7 @@ Tool calls are blocked for this rewrite, so answer from what you already have.`,
 			clamp: cycle, branch, contextEntries: event.context.contextEntries, acceptedEntryId: verdict.entryId, reason: verdict.reason,
 		});
 		cycle = { phase: "idle" };
-		return { entries: [...event.entries, ...drafts] };
+		if (drafts) return { entries: [...event.entries, ...drafts] };
 	});
 
 	pi.on("tool_call", (_event, ctx) => {

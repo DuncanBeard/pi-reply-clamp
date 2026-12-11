@@ -76,7 +76,7 @@ The long draft still streams. Then a dim line appears for each retry, such as `r
 
 - The long draft shows while it streams.
 - An abort mid-cycle leaves the cycle in the model's context.
-- Sending a message during a rewrite ends the cycle without editing it, leaving the draft, rewrite and kickback in the model's context.
+- A message during a rewrite, or another extension hiding the accepted reply, ends the cycle without clamp edits, leaving the remaining cycle messages in the model's context.
 - Threshold compaction between attempts puts the draft in its summary.
 - On OpenAI Codex over WebSocket, pi sends the full body once after a cycle.
 - A crash mid-cycle leaves the cycle in context, because cycle state lives in memory.
