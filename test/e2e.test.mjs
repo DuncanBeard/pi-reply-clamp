@@ -427,6 +427,25 @@ test("a resumed session restores the last clamp state on its branch", (t) => {
 	assert.deepEqual(records(resumed.entries), []);
 });
 
+test("rewinding before /clamp off restores the clamp state for that branch", (t) => {
+	const { requests, history } = runPi(t, {
+		saveSession: true,
+		extensions: ["./test/rewind-clamp.ts"],
+		steps: [{ text: "Ready." }, { text: "draft ".repeat(40).trim() }, { text: "A shorter reply." }],
+		prompts: ["Say hello.", "/clamp 25", "/clamp off", "/rewind-clamp", "Give me a summary."],
+	});
+
+	assert.deepEqual(history.filter((entry) => entry.type === "custom" && entry.customType === "reply-clamp/session")
+		.map(({ data }) => data), [
+		{ enabled: true, limitOverride: 25, hint: false },
+		{ enabled: false, limitOverride: 25, hint: false },
+	]);
+	assert.deepEqual(kickbacks(history).map(({ details }) => details), [
+		{ words: 40, limit: 25, retry: 1, totalRetries: 2 },
+	]);
+	assert.equal(requests.length, 3);
+});
+
 test("an empty schedule records an over-limit reply without retrying or editing it", (t) => {
 	const reply = "draft ".repeat(40).trim();
 	const run = runPi(t, {
