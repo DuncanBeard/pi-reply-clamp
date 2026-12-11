@@ -3,7 +3,7 @@ import { Text } from "@earendil-works/pi-tui";
 import {
 	countWords, formatKickback, formatRecord, judge, parseClampCommand, parseKickbackDetails, parseRecordSummary,
 	parseSessionState, parseSettings, resolvePolicy, shortestAttempt,
-	type AcceptReason, type Attempt, type ClampPolicy, type ClampSettings, type KickbackDetails, type SessionState, type Verdict,
+	type AcceptReason, type Attempt, type ClampDecision, type ClampPolicy, type ClampSettings, type KickbackDetails, type SessionState,
 } from "./core.ts";
 
 const kickbackType = "reply-clamp/kickback";
@@ -90,6 +90,7 @@ export default function (pi: ExtensionAPI) {
 	let cycle: Cycle = { phase: "idle" };
 	let sessionState: SessionState | undefined;
 	let runState: SessionState | undefined;
+	const readSettings = () => parseSettings(pi.getSettings());
 
 	pi.registerMessageRenderer(kickbackType, (message, { outputPad }, theme) => {
 		const details = parseKickbackDetails(message.details);
@@ -102,13 +103,13 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", (_event, ctx) => {
-		const { settings, problems } = parseSettings(pi.getSettings());
+		const { settings, problems } = readSettings();
 		sessionState = stateForBranch(ctx.sessionManager.getBranch(), settings.hint);
 		if (ctx.hasUI) for (const problem of problems) ctx.ui.notify(problem, "warning");
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
-		const { settings } = parseSettings(pi.getSettings());
+		const { settings } = readSettings();
 		sessionState = stateForBranch(ctx.sessionManager.getBranch(), settings.hint);
 	});
 
@@ -126,7 +127,7 @@ export default function (pi: ExtensionAPI) {
 			switch (command.kind) {
 				case "status": {
 					if (!ctx.hasUI) return;
-					const { settings } = parseSettings(pi.getSettings());
+					const { settings } = readSettings();
 					const policy = modelPolicy({ settings, model: ctx.model, state });
 					const limit = policy ? `limit ${policy.limitWords} words, retry overage ${JSON.stringify(policy.retryOverage)}`
 						: ctx.model ? "off for this model" : "no model selected";
@@ -155,7 +156,7 @@ export default function (pi: ExtensionAPI) {
 		runState = sessionState;
 		const { sections } = event.systemPromptOptions;
 		if (runState?.enabled && runState.hint) {
-			const { settings } = parseSettings(pi.getSettings());
+			const { settings } = readSettings();
 			const policy = modelPolicy({ settings, model: ctx.model, state: runState });
 			if (policy && scopeAllows(settings.scope, ctx.hasUI)) {
 				sections["reply-length"] = `Keep each final reply under ${policy.limitWords} words, not counting fenced code blocks.`;
@@ -184,7 +185,7 @@ export default function (pi: ExtensionAPI) {
 			if (!runState?.enabled || !last) return;
 			const { entryId, reply } = last;
 
-			const { settings } = parseSettings(pi.getSettings());
+			const { settings } = readSettings();
 			if (!scopeAllows(settings.scope, ctx.hasUI)) return;
 			const policy = resolvePolicy(settings, reply.provider, reply.model, runState.limitOverride);
 			if (!policy) return;
@@ -198,7 +199,7 @@ export default function (pi: ExtensionAPI) {
 			cycle.attempts.push({ entryId: last.entryId, words: countWords(last.reply) });
 		}
 
-		const verdict: Verdict | { kind: "accept"; entryId: string; reason: "error" } = !last
+		const verdict: ClampDecision = !last
 			? { kind: "accept", entryId: shortestAttempt(cycle.attempts).entryId, reason: "error" }
 			: judge(cycle.policy, cycle.attempts);
 		if (verdict.kind === "retry") {

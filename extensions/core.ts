@@ -2,11 +2,12 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 
 export type ClampPolicy = { limitWords: number; retryOverage: number[] };
 export type Attempt = { entryId: string; words: number };
-export type Verdict =
+type Verdict =
 	| { kind: "retry" }
 	| { kind: "accept"; entryId: string; reason: "within-limit" | "schedule-exhausted" };
 
-export type AcceptReason = Extract<Verdict, { kind: "accept" }>["reason"] | "error";
+export type ClampDecision = Verdict | { kind: "accept"; entryId: string; reason: "error" };
+export type AcceptReason = Extract<ClampDecision, { kind: "accept" }>["reason"];
 export type KickbackDetails = { words: number; limit: number; retry: number; totalRetries: number };
 type RecordSummary = { words: number; retries: number; reason: AcceptReason };
 
@@ -42,9 +43,8 @@ export function parseClampCommand(args: string): ClampCommand {
 	return { kind: "invalid" };
 }
 
-export function countWords(message: AssistantMessage | readonly AssistantMessage["content"][number][]): number {
-	const blocks = "content" in message ? message.content : message;
-	const text = blocks.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+export function countWords(message: AssistantMessage): number {
+	const text = message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
 	let fence: string | undefined;
 	let words = 0;
 
@@ -164,9 +164,10 @@ export function judge(policy: ClampPolicy, attempts: readonly [Attempt, ...Attem
 	if (overage !== undefined && actualOverage <= overage) {
 		return { kind: "accept", entryId: last.entryId, reason: "within-limit" };
 	}
-	if (n !== policy.retryOverage.length) return { kind: "retry" };
-
-	return { kind: "accept", entryId: shortestAttempt(attempts).entryId, reason: "schedule-exhausted" };
+	if (n >= policy.retryOverage.length) {
+		return { kind: "accept", entryId: shortestAttempt(attempts).entryId, reason: "schedule-exhausted" };
+	}
+	return { kind: "retry" };
 }
 
 function parseWordCount(value: unknown): number | undefined {
@@ -187,9 +188,7 @@ export function parseKickbackDetails(raw: unknown): KickbackDetails | undefined 
 
 export function parseRecordSummary(raw: unknown): RecordSummary | undefined {
 	if (!isRecord(raw)) return undefined;
-	const { model, limitWords, retryOverage, hint, reason, attempts, acceptedEntryId } = raw;
-	if (typeof model !== "string" || parsePositiveInteger(limitWords) === undefined ||
-		parseRetryOverage(retryOverage) === undefined || typeof hint !== "boolean") return undefined;
+	const { reason, attempts, acceptedEntryId } = raw;
 	if (reason !== "within-limit" && reason !== "schedule-exhausted" && reason !== "error") return undefined;
 	if (typeof acceptedEntryId !== "string" || !Array.isArray(attempts)) return undefined;
 	const entries: unknown[] = attempts;
@@ -213,8 +212,7 @@ export function formatRecord({ words, retries, reason }: RecordSummary): string 
 	const count = `${formatNumber.format(words)} ${words === 1 ? "word" : "words"}`;
 	switch (reason) {
 		case "within-limit":
-			return retries === 0 ? `reply clamp: kept ${count}`
-				: `reply clamp: kept ${count} after ${formatNumber.format(retries)} ${retries === 1 ? "retry" : "retries"}`;
+			return `reply clamp: kept ${count} after ${formatNumber.format(retries)} ${retries === 1 ? "retry" : "retries"}`;
 		case "schedule-exhausted":
 			return retries === 0 ? `reply clamp: record only, kept ${count}`
 				: `reply clamp: schedule used up, kept the shortest (${count})`;

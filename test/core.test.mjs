@@ -6,6 +6,13 @@ import {
 } from "../extensions/core.ts";
 
 const text = (value) => ({ type: "text", text: value });
+const assistant = (...content) => ({
+	role: "assistant", content, api: "faux", provider: "faux", model: "scripted", stopReason: "stop", timestamp: 0,
+	usage: {
+		input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	},
+});
 
 for (const [description, prose, words] of [
 	["plain prose across whitespace", "One two\nthree\tfour.", 4],
@@ -18,28 +25,25 @@ for (const [description, prose, words] of [
 	["code indented by four spaces, even with fence markers", "    ```\n    return value;\n    ```\nAfter", 3],
 ]) {
 	test(`countWords handles ${description}`, () => {
-		assert.equal(countWords([text(prose)]), words);
+		assert.equal(countWords(assistant(text(prose))), words);
 	});
 }
 
 test("countWords joins text blocks with newlines and removes both fence lines", () => {
-	assert.equal(countWords([
+	assert.equal(countWords(assistant(
 		text("Count this"),
 		text("   ```js\nnot counted"),
 		text("   ``` also skipped\nCount that"),
-	]), 4);
+	)), 4);
 });
 
 test("countWords ignores thinking and tool calls in an assistant message", () => {
-	assert.equal(countWords({
-		role: "assistant",
-		content: [
-			text("Hello"),
-			{ type: "thinking", thinking: "Do not count this." },
-			{ type: "toolCall", id: "call-1", name: "search", arguments: { query: "Do not count this either." } },
-			text("reader"),
-		],
-	}), 2);
+	assert.equal(countWords(assistant(
+		text("Hello"),
+		{ type: "thinking", thinking: "Do not count this." },
+		{ type: "toolCall", id: "call-1", name: "search", arguments: { query: "Do not count this either." } },
+		text("reader"),
+	)), 2);
 });
 
 const defaults = { limitWords: 400, retryOverage: [0.25, 0.5], models: [], hint: false, scope: "interactive" };
@@ -182,6 +186,12 @@ test("judge accepts an over-limit draft when the schedule is empty", () => {
 	});
 });
 
+test("judge accepts the shortest attempt even past the retry schedule", () => {
+	assert.deepEqual(judge({ limitWords: 100, retryOverage: [0.25] }, attempts(160, 140, 180)), {
+		kind: "accept", entryId: "retry-1", reason: "schedule-exhausted",
+	});
+});
+
 const kickbackDetails = { words: 1840, limit: 400, retry: 1, totalRetries: 2 };
 
 test("formatKickback shows the word count, limit and position in the schedule", () => {
@@ -218,9 +228,16 @@ for (const [description, record, line] of [
 	});
 }
 
-test("parseRecordSummary rejects malformed records and unknown accepted entry IDs", () => {
+test("parseRecordSummary needs only attempts, the accepted entry ID and the reason", () => {
+	const record = { attempts: attempts(1840, 470), acceptedEntryId: "retry-1", reason: "within-limit" };
+	const summary = { words: 470, retries: 1, reason: "within-limit" };
+	assert.deepEqual(parseRecordSummary(record), summary);
+	assert.deepEqual(parseRecordSummary({ ...record, retryOverage: [-1] }), summary);
+});
+
+test("parseRecordSummary rejects malformed summaries and unknown accepted entry IDs", () => {
 	const record = { ...recordBase, retryOverage: [0.25], attempts: attempts(1840, 470), acceptedEntryId: "retry-1", reason: "within-limit" };
-	for (const raw of [null, {}, { ...record, retryOverage: [-1] }, { ...record, reason: "aborted" },
+	for (const raw of [null, {}, { ...record, reason: "aborted" },
 		{ ...record, attempts: attempts(1840, -1) }, { ...record, acceptedEntryId: "missing" }]) {
 		assert.equal(parseRecordSummary(raw), undefined);
 	}
