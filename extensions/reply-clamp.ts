@@ -14,6 +14,14 @@ type Cycle =
 	| { phase: "clamping"; policy: ClampPolicy; model: string; hint: boolean; attempts: [Attempt, ...Attempt[]] };
 type Clamping = Extract<Cycle, { phase: "clamping" }>;
 
+function isUserEntry(entry: SessionEntry): boolean {
+	return entry.type === "custom_message" || (entry.type === "message" && entry.message.role === "user");
+}
+
+function isKickback(entry: SessionEntry | undefined): boolean {
+	return entry?.type === "custom_message" && entry.customType === kickbackType;
+}
+
 function stateForBranch(branch: readonly SessionEntry[], defaultHint: boolean): SessionState {
 	const entry = branch.findLast((entry) => entry.type === "custom" && entry.customType === sessionType);
 	const saved = entry?.type === "custom" ? parseSessionState(entry.data) : undefined;
@@ -56,7 +64,7 @@ function acceptanceDrafts({ clamp, branch, acceptedEntryId, reason }: {
 		if (entry.id === acceptedEntryId) continue;
 		if (
 			(entry.type === "message" && (entry.message.role === "assistant" || entry.message.role === "toolResult")) ||
-			(entry.type === "custom_message" && entry.customType === kickbackType)
+			isKickback(entry)
 		) {
 			drafts.push({ type: "context_edit", targetId: entry.id, replacement: null });
 		}
@@ -157,6 +165,16 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("agent_before_settle", (event, ctx) => {
 		if (event.outcome === "aborted") return;
+		const branch = ctx.sessionManager.getBranch();
+		const pending = event.context.pendingMessages.length > 0;
+		if (cycle.phase === "clamping") {
+			const firstId = cycle.attempts[0].entryId;
+			const start = branch.findIndex((entry) => entry.id === firstId);
+			if (pending || (start >= 0 && branch.slice(start + 1).some((entry) => isUserEntry(entry) && !isKickback(entry)))) {
+				cycle = { phase: "idle" };
+			}
+		}
+		if (pending) return;
 		const candidate = event.outcome === "completed" ? lastJudgeableReply(event.context) : undefined;
 		const last = cycle.phase === "clamping" && cycle.attempts.some(({ entryId }) => entryId === candidate?.entryId)
 			? undefined : candidate;
@@ -200,14 +218,14 @@ Tool calls are blocked for this rewrite, so answer from what you already have.`,
 		}
 
 		const drafts = acceptanceDrafts({
-			clamp: cycle, branch: ctx.sessionManager.getBranch(), acceptedEntryId: verdict.entryId, reason: verdict.reason,
+			clamp: cycle, branch, acceptedEntryId: verdict.entryId, reason: verdict.reason,
 		});
 		cycle = { phase: "idle" };
 		return { entries: [...event.entries, ...drafts] };
 	});
 
-	pi.on("tool_call", () => {
-		if (cycle.phase === "clamping") {
+	pi.on("tool_call", (_event, ctx) => {
+		if (cycle.phase === "clamping" && isKickback(ctx.sessionManager.getBranch().findLast(isUserEntry))) {
 			return { block: true, reason: "Tool calls are blocked while you rewrite your reply to fit the length limit. Reply with text only." };
 		}
 	});

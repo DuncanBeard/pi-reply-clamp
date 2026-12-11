@@ -24,7 +24,7 @@ function requestDump(requests) {
 	]).join("\n");
 }
 
-function runPi(t, { steps, prompts, settings, saveSession = false, sessionFile }) {
+function runPi(t, { steps, prompts, settings, saveSession = false, sessionFile, extensions = [], env = {} }) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-reply-clamp-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const log = join(dir, "requests.log");
@@ -38,7 +38,7 @@ function runPi(t, { steps, prompts, settings, saveSession = false, sessionFile }
 	const args = [
 		"--mode", "json", "-ne",
 		...sessionArgs,
-		"-e", "./test/faux-provider.ts", "-e", ".",
+		"-e", "./test/faux-provider.ts", ...extensions.flatMap((path) => ["-e", path]), "-e", ".",
 		"--provider", "faux", "--model", "scripted",
 		...prompts,
 	];
@@ -51,7 +51,7 @@ function runPi(t, { steps, prompts, settings, saveSession = false, sessionFile }
 			encoding: "utf8",
 			timeout: 60_000,
 			shell: windows,
-			env: { ...process.env, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: dir, FAUX_STEPS: JSON.stringify(steps), FAUX_LOG: log },
+			env: { ...process.env, ...env, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: dir, FAUX_STEPS: JSON.stringify(steps), FAUX_LOG: log },
 		},
 	);
 	const requests = readJsonLines(readFileSync(log, "utf8"));
@@ -247,6 +247,49 @@ test("a tool call during a rewrite is blocked and neither call nor result reach 
 	assert.equal(decisions.length, 1);
 	assert.equal(decisions[0].data.reason, "within-limit");
 	assert.deepEqual(decisions[0].data.attempts.map(({ words }) => words), [40, 22]);
+});
+
+test("a follow-up during a rewrite leaves the cycle in context and can use tools", (t) => {
+	const draft = "draft ".repeat(40).trim();
+	const rewrite = "A shorter reply.";
+	const followUp = "Read the title in SPEC.md.";
+	const answer = "The title is pi-reply-clamp spec.";
+	const nextPrompt = "What comes next?";
+	const { requests, events, entries } = runPi(t, {
+		extensions: ["./test/interject.ts"],
+		env: { INTERJECT_AT: "2", INTERJECT_TEXT: followUp },
+		steps: [
+			{ text: draft },
+			{ text: rewrite },
+			{ toolCall: { name: "read", args: { path: "SPEC.md", limit: 1 } } },
+			{ text: answer },
+			{ text: "Done." },
+		],
+		prompts: ["Give me a summary.", nextPrompt],
+	});
+
+	assert.equal(requests.length, 5);
+	const [first, , answering, afterTool, next] = requests;
+	const reminders = kickbacks(entries);
+	assert.equal(reminders.length, 1);
+	assert.deepEqual(conversation(answering.slice(first.length)), [
+		textMessage("assistant", draft),
+		textMessage("user", reminders[0].content),
+		textMessage("assistant", rewrite),
+		textMessage("user", followUp),
+	]);
+
+	const toolEnds = events.filter((event) => event.type === "tool_execution_end");
+	assert.equal(toolEnds.length, 1);
+	assert.equal(toolEnds[0].isError, false, JSON.stringify(toolEnds[0].result));
+	assert.deepEqual(contextEdits(entries), []);
+	assert.deepEqual(records(entries), []);
+	assert.deepEqual(afterTool.slice(0, answering.length), answering);
+	assert.deepEqual(next.slice(0, afterTool.length), afterTool);
+	assert.deepEqual(conversation(next.slice(afterTool.length)), [
+		textMessage("assistant", answer),
+		textMessage("user", nextPrompt),
+	]);
 });
 
 test("words in a fenced code block do not trigger a rewrite", (t) => {
