@@ -6,14 +6,36 @@ A reply over the word limit goes back with a request to rewrite it. Each retry g
 
 ## Install
 
+The clamp needs a pi version with `agent_before_settle` and `context_edit`. It is tested with pi 1.5.2.
+
+Install it for every pi session:
+
 ```bash
 pi install git:github.com/DuncanBeard/pi-reply-clamp
 ```
 
-Try it without installing:
+This adds the package to `~/.pi/agent/settings.json`, and new pi sessions load it. To install it for one project only, run the same command with `-l` in that project. Pi then writes the package to the project's `.pi/settings.json` and loads it only when you trust the project.
+
+To try it in one session without installing it:
 
 ```bash
 pi -e git:github.com/DuncanBeard/pi-reply-clamp
+```
+
+To run it from a local clone:
+
+```bash
+git clone https://github.com/DuncanBeard/pi-reply-clamp
+pi install ./pi-reply-clamp
+```
+
+To check that it loaded, run `/clamp` in pi. It shows whether the clamp is on, the limit and retry schedule for the current model, the hint state and the scope.
+
+To update or remove it:
+
+```bash
+pi update git:github.com/DuncanBeard/pi-reply-clamp
+pi remove git:github.com/DuncanBeard/pi-reply-clamp
 ```
 
 ## How a reply is judged
