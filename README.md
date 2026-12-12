@@ -78,7 +78,8 @@ The long draft still streams. Then a dim line appears for each retry, such as `r
 - An abort mid-cycle leaves the cycle in the model's context. If a later handler returns `continue: false` after the clamp adds a kickback, the kickback stays in context without a rewrite.
 - Each run gets at most one clamp cycle, even if an extension requests another reply after acceptance.
 - A human or extension follow-up during a rewrite lifts the tool block and drops the cycle without edits. The cycle stays in context, and the clamp skips the reply to the follow-up.
-- A pending message or a continuation another extension has already requested at settlement prevents a new cycle for that reply.
+- A pending message or a continuation another extension has already requested at settlement prevents a new cycle for that reply. During a rewrite, either one ends the cycle without another retry. If the rewrite still misses its allowance, the clamp keeps the shortest attempt and records the reason `interrupted`.
+- Extension order matters. A continuation from an extension that loads after the clamp goes out in the same request as the kickback, and the clamp judges the answer as the rewrite. Load the clamp after extensions that request continuations when a run settles.
 - Each blocked tool call during a rewrite costs another request. The retry schedule still limits the number of attempts.
 - If the newest reply is hidden or can't be checked, the clamp doesn't look back at earlier replies to start a cycle.
 - If another extension hides the reply the clamp would keep, the clamp leaves the remaining cycle messages in context.
